@@ -1,0 +1,1837 @@
+import { useEffect, useRef, useState, useCallback } from "react";
+
+// ============================================================
+// NEROX — Crystal Realms (Isometric 2.5D Build)
+// Single-file React artifact. No external deps, no CDN.
+// ============================================================
+
+const TILE_W = 64, TILE_H = 32;
+const COLORS = {
+  bgVoid: "#0A0A0F", cyan: "#5EEAD4", gold: "#F4C95D", violet: "#9D4EDD",
+  red: "#ef4444", textDim: "#8B9AA8",
+};
+const MAP_SIZE = 60; // 60x60 tile world — much larger than before
+
+function rand(min, max) { return Math.random() * (max - min) + min; }
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
+function lerp(a, b, t) { return a + (b - a) * t; }
+function angleDiff(a, b) { let d = b - a; while (d > Math.PI) d -= Math.PI * 2; while (d < -Math.PI) d += Math.PI * 2; return d; }
+function hashNoise(x, y) { let h = Math.sin(x * 127.1 + y * 311.7) * 43758.5453; return h - Math.floor(h); }
+
+function worldToScreen(x, y, camX, camY) {
+  const sx = (x - y) * (TILE_W / 2);
+  const sy = (x + y) * (TILE_H / 2);
+  const camSx = (camX - camY) * (TILE_W / 2);
+  const camSy = (camX + camY) * (TILE_H / 2);
+  return { x: sx - camSx, y: sy - camSy };
+}
+function shadeColor(hex, percent) {
+  const num = parseInt(hex.replace("#", ""), 16);
+  let r = (num >> 16) + percent, g = ((num >> 8) & 0x00ff) + percent, b = (num & 0x0000ff) + percent;
+  r = clamp(r, 0, 255); g = clamp(g, 0, 255); b = clamp(b, 0, 255);
+  return `rgb(${r},${g},${b})`;
+}
+function roundRectPath(ctx, x, y, w, h, r) {
+  ctx.beginPath(); ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+
+// ---------------- Procedural sprite drawing ----------------
+function drawGroundTile(ctx, sx, sy, biome, variant) {
+  const palettes = {
+    grass: ["#2e7d5c", "#357d63", "#296e51", "#3a8a6a"],
+    path: ["#6b4a2f", "#75512f", "#624227"],
+    sand: ["#c9a35f", "#d1ac68", "#bf9854"],
+    stone: ["#5c5f66", "#65686f", "#53565c"],
+    water: ["#1f4f6b", "#235a78", "#1a4660"],
+  };
+  const colors = palettes[biome] || palettes.grass;
+  ctx.save();
+  ctx.translate(sx, sy);
+  ctx.beginPath();
+  ctx.moveTo(0, -TILE_H / 2); ctx.lineTo(TILE_W / 2, 0); ctx.lineTo(0, TILE_H / 2); ctx.lineTo(-TILE_W / 2, 0);
+  ctx.closePath();
+  ctx.fillStyle = colors[variant % colors.length];
+  ctx.fill();
+  ctx.restore();
+}
+function drawShadow(ctx, sx, sy, scale = 1) {
+  ctx.save(); ctx.translate(sx, sy);
+  ctx.fillStyle = "rgba(0,0,0,0.35)";
+  ctx.beginPath(); ctx.ellipse(0, 0, 16 * scale, 7 * scale, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+function drawWeaponIcon(ctx, weapon, attackPhase) {
+  ctx.save();
+  if (weapon === "sword") {
+    ctx.fillStyle = "#c7d2e0"; ctx.fillRect(-1.5, -22, 3, 22);
+    ctx.fillStyle = "#8a6a2f"; ctx.fillRect(-4, -2, 8, 4);
+  } else if (weapon === "bow") {
+    ctx.strokeStyle = "#8a6a2f"; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.arc(0, -8, 10, -Math.PI * 0.4, Math.PI * 0.4); ctx.stroke();
+    ctx.strokeStyle = "rgba(255,255,255,0.5)"; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(0, -17); ctx.lineTo(0, 1); ctx.stroke();
+  } else if (weapon === "blaster") {
+    ctx.fillStyle = "#3a4a5a"; ctx.fillRect(-3, -14, 8, 10);
+    ctx.fillStyle = "#5EEAD4"; ctx.shadowColor = "#5EEAD4"; ctx.shadowBlur = attackPhase !== null ? 10 : 4;
+    ctx.fillRect(-1, -16, 4, 4);
+  }
+  ctx.restore();
+}
+function drawCharacter(ctx, sx, sy, opts) {
+  const {
+    dir = 2, walkPhase = 0, attackPhase = null, hurt = false,
+    bodyColor = "#2fd9c2", accentColor = "#0d2b25", skinColor = "#e8c9a0",
+    weapon = "sword", scale = 1, hop = 0, isEnemy = false, enemyHue = "#8b2fb5", glow = null,
+  } = opts;
+  const facingAngles = [Math.PI * 1.5, Math.PI * 1.75, 0, Math.PI * 0.25, Math.PI * 0.5, Math.PI * 0.75, Math.PI, Math.PI * 1.25];
+  const facing = facingAngles[dir];
+  const faceX = Math.cos(facing), faceY = Math.sin(facing);
+  const bob = Math.sin(walkPhase * Math.PI * 2) * 2.2;
+
+  ctx.save();
+  ctx.translate(sx, sy - hop);
+  ctx.scale(scale, scale);
+  const primary = isEnemy ? enemyHue : bodyColor;
+  const secondary = isEnemy ? "#3a1545" : accentColor;
+  if (glow) { ctx.shadowColor = glow; ctx.shadowBlur = 16; }
+
+  const legSwing = Math.sin(walkPhase * Math.PI * 2) * 5;
+  ctx.fillStyle = secondary;
+  ctx.save(); ctx.translate(-4, 6 + bob * 0.3); ctx.rotate(legSwing * 0.04); ctx.fillRect(-3, 0, 6, 12); ctx.restore();
+  ctx.save(); ctx.translate(4, 6 + bob * 0.3); ctx.rotate(-legSwing * 0.04); ctx.fillRect(-3, 0, 6, 12); ctx.restore();
+
+  ctx.fillStyle = primary;
+  roundRectPath(ctx, -10, -14 + bob * 0.4, 20, 22, 7); ctx.fill();
+  ctx.fillStyle = secondary; ctx.fillRect(-3, -10 + bob * 0.4, 6, 14);
+
+  const armSwing = attackPhase !== null ? Math.sin(attackPhase * Math.PI) * 30 : legSwing * -0.5;
+  ctx.save();
+  ctx.translate(-11, -6 + bob * 0.4); ctx.rotate((armSwing * Math.PI) / 180);
+  ctx.fillStyle = primary; ctx.fillRect(-3, 0, 6, 14);
+  ctx.restore();
+
+  ctx.save();
+  ctx.translate(11, -6 + bob * 0.4);
+  let weaponArmAngle = -legSwing * 0.5;
+  if (attackPhase !== null) {
+    if (weapon === "sword") weaponArmAngle = -90 + attackPhase * 160;
+    else weaponArmAngle = -10 + Math.sin(attackPhase * Math.PI) * 20;
+  }
+  ctx.rotate((weaponArmAngle * Math.PI) / 180);
+  ctx.fillStyle = primary; ctx.fillRect(-3, 0, 6, 14);
+  ctx.translate(0, 14);
+  drawWeaponIcon(ctx, weapon, attackPhase);
+  ctx.restore();
+
+  ctx.fillStyle = isEnemy ? "#caa0d8" : skinColor;
+  ctx.beginPath(); ctx.arc(0, -20 + bob * 0.4, 9, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#1a1a1a";
+  ctx.beginPath(); ctx.arc(faceX * 4, -20 + bob * 0.4 + faceY * 2, 1.6, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = secondary;
+  ctx.beginPath(); ctx.arc(0, -23 + bob * 0.4, 9, Math.PI, Math.PI * 2); ctx.fill();
+
+  if (hurt) {
+    ctx.globalCompositeOperation = "source-atop";
+    ctx.fillStyle = "rgba(255,60,60,0.55)";
+    ctx.fillRect(-20, -36, 40, 56);
+    ctx.globalCompositeOperation = "source-over";
+  }
+  ctx.restore();
+}
+function drawTree(ctx, sx, sy, variant = 0, scale = 1) {
+  ctx.save(); ctx.translate(sx, sy); ctx.scale(scale, scale);
+  ctx.fillStyle = "#4a3324"; ctx.fillRect(-3, -6, 6, 16);
+  const hues = [["#1f6e4a", "#2fbf71"], ["#1a6b52", "#37d68a"], ["#256b3a", "#52e0a0"]];
+  const [dark, light] = hues[variant % hues.length];
+  ctx.fillStyle = dark;
+  ctx.beginPath(); ctx.arc(-4, -22, 16, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(6, -26, 14, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = light;
+  ctx.beginPath(); ctx.arc(0, -30, 17, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+function drawRock(ctx, sx, sy, scale = 1) {
+  ctx.save(); ctx.translate(sx, sy); ctx.scale(scale, scale);
+  ctx.fillStyle = "#52565e";
+  ctx.beginPath(); ctx.moveTo(-14, 4); ctx.lineTo(-9, -10); ctx.lineTo(2, -16); ctx.lineTo(13, -7); ctx.lineTo(10, 5); ctx.lineTo(-4, 8); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = "#666b74";
+  ctx.beginPath(); ctx.moveTo(-9, -10); ctx.lineTo(2, -16); ctx.lineTo(2, -4); ctx.lineTo(-6, -2); ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+function drawBuilding(ctx, sx, sy, w, h, roofColor, wallColor, scale = 1) {
+  ctx.save(); ctx.translate(sx, sy); ctx.scale(scale, scale);
+  const halfW = w / 2;
+  ctx.fillStyle = wallColor; ctx.fillRect(-halfW, -h, w, h);
+  ctx.fillStyle = shadeColor(wallColor, -18); ctx.fillRect(halfW - 6, -h, 6, h);
+  ctx.fillStyle = "#3a2a1a"; ctx.fillRect(-8, -22, 16, 22);
+  ctx.fillStyle = "#F4C95D"; ctx.globalAlpha = 0.85; ctx.fillRect(-halfW + 10, -h + 14, 12, 12); ctx.globalAlpha = 1;
+  ctx.fillStyle = roofColor;
+  ctx.beginPath(); ctx.moveTo(-halfW - 8, -h); ctx.lineTo(0, -h - 26); ctx.lineTo(halfW + 8, -h); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = shadeColor(roofColor, -20);
+  ctx.beginPath(); ctx.moveTo(0, -h - 26); ctx.lineTo(halfW + 8, -h); ctx.lineTo(halfW - 4, -h); ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+function makeParticle(x, y, opts = {}) {
+  return { x, y, z: opts.z || 0, vx: opts.vx || 0, vy: opts.vy || 0, vz: opts.vz || 0, life: opts.life || 0.5, maxLife: opts.life || 0.5, color: opts.color || "#fff", size: opts.size || 4, gravity: opts.gravity || 0, shape: opts.shape || "circle" };
+}
+function updateParticle(p, dt) {
+  p.life -= dt; p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt; p.vz -= (p.gravity || 0) * dt;
+  return p.life > 0;
+}
+function drawParticle(ctx, p, sx, sy) {
+  const t = p.life / p.maxLife;
+  ctx.save(); ctx.globalAlpha = clamp(t, 0, 1); ctx.fillStyle = p.color; ctx.shadowColor = p.color; ctx.shadowBlur = 6;
+  if (p.shape === "circle") { ctx.beginPath(); ctx.arc(sx, sy - p.z, p.size * t + p.size * 0.3, 0, Math.PI * 2); ctx.fill(); }
+  else ctx.fillRect(sx - p.size / 2, sy - p.z - p.size / 2, p.size, p.size);
+  ctx.restore();
+}
+
+// ---------------- Weapons ----------------
+const WEAPONS = {
+  sword: { name: "Crystal Blade", type: "melee", damage: 28, range: 1.3, cooldown: 0.45, icon: "🗡️" },
+  bow: { name: "Wind Bow", type: "projectile", damage: 18, range: 7, cooldown: 0.6, speed: 9, icon: "🏹" },
+  blaster: { name: "Arc Blaster", type: "projectile", damage: 12, range: 6, cooldown: 0.22, speed: 13, icon: "🔫" },
+};
+const WEAPON_SKINS = {
+  sword: [
+    { id: "sword_default", name: "Crystal Blade", price: 0, color: "#c7d2e0" },
+    { id: "sword_ember", name: "Ember Edge", price: 6, color: "#ff8a4a", currency: "crystals" },
+    { id: "sword_void", name: "Void Reaper", price: 12, color: "#9D4EDD", currency: "crystals" },
+  ],
+  bow: [
+    { id: "bow_default", name: "Wind Bow", price: 0, color: "#8a6a2f" },
+    { id: "bow_storm", name: "Storm Bow", price: 8, color: "#5EEAD4", currency: "crystals" },
+  ],
+  blaster: [
+    { id: "blaster_default", name: "Arc Blaster", price: 0, color: "#5EEAD4" },
+    { id: "blaster_gold", name: "Gilded Blaster", price: 10, color: "#F4C95D", currency: "crystals" },
+  ],
+};
+
+// ---------------- Missions ----------------
+// Open missions are available immediately. Chained missions unlock once
+// their prerequisite(s) are complete, building toward the final boss.
+function freshMissions() {
+  return [
+    {
+      id: "m_camp", title: "Clear the Bandit Camp", desc: "Defeat all 5 raiders holding the camp south of the village",
+      goal: 5, progress: 0, reward: { coins: 180, crystals: 2 }, done: false, claimed: false, locked: false, chain: 0,
+    },
+    {
+      id: "m_wolf", title: "Hunt the Alpha Wolf", desc: "Track down and defeat the Alpha Wolf prowling the eastern wilds",
+      goal: 1, progress: 0, reward: { coins: 220, crystals: 3 }, done: false, claimed: false, locked: false, chain: 0,
+    },
+    {
+      id: "m_tower", title: "Destroy the Crystal Tower", desc: "The tower in the southeast keeps spawning raiders — bring it down",
+      goal: 1, progress: 0, reward: { coins: 200, crystals: 3 }, done: false, claimed: false, locked: false, chain: 0,
+    },
+    {
+      id: "m_wave", title: "Defend the Village", desc: "Stand at the village center and survive 3 waves of raiders — don't let the village fall",
+      goal: 1, progress: 0, reward: { coins: 240, crystals: 3 }, done: false, claimed: false, locked: false, chain: 0,
+    },
+    {
+      id: "m_escort", title: "Escort Old Maren", desc: "Guide Maren safely from the village to the old watchtower — ambushes await on the road",
+      goal: 1, progress: 0, reward: { coins: 260, crystals: 4 }, done: false, claimed: false, locked: true, chain: 1, requires: ["m_wave"],
+    },
+    {
+      id: "m_leader", title: "Defeat Gang Leader Korrath", desc: "Korrath guards the path to the ruins — clear the camp and tower first to draw him out",
+      goal: 1, progress: 0, reward: { coins: 260, crystals: 4 }, done: false, claimed: false, locked: true, chain: 1, requires: ["m_camp", "m_tower"],
+    },
+    {
+      id: "m_boss", title: "Guardian's End", desc: "With Korrath fallen and the village safe, the way to the Shadow Guardian is open. End this.",
+      goal: 1, progress: 0, reward: { coins: 600, crystals: 12 }, done: false, claimed: false, locked: true, chain: 2, requires: ["m_leader", "m_wolf", "m_escort"],
+    },
+  ];
+}
+
+const ACHIEVEMENTS = [
+  { id: "camp_cleared", name: "Camp Cleared", desc: "Clear the Bandit Camp", goal: 1, icon: "🏴" },
+  { id: "wolf_slain", name: "Beast Hunter", desc: "Defeat the Alpha Wolf", goal: 1, icon: "🐺" },
+  { id: "tower_destroyed", name: "Tower Breaker", desc: "Destroy the Crystal Tower", goal: 1, icon: "🗼" },
+  { id: "village_defended", name: "Village Defender", desc: "Survive all 3 raider waves", goal: 1, icon: "🛡️" },
+  { id: "escort_complete", name: "Safe Passage", desc: "Escort Maren to the watchtower", goal: 1, icon: "🧭" },
+  { id: "leader_slain", name: "Leaderless", desc: "Defeat Gang Leader Korrath", goal: 1, icon: "💀" },
+  { id: "enemies_15", name: "Battle-Hardened", desc: "Defeat 15 enemies total", goal: 15, icon: "⚔️" },
+  { id: "boss_1", name: "Guardian Slayer", desc: "Defeat the Shadow Guardian", goal: 1, icon: "👑" },
+  { id: "explore_4", name: "Cartographer", desc: "Discover 4 points of interest", goal: 4, icon: "🗺️" },
+  { id: "weapon_switch", name: "Arsenal", desc: "Use all 3 weapon types", goal: 3, icon: "🔱" },
+];
+
+const DEFAULT_SAVE = {
+  level: 1, xp: 0, coins: 200, crystals: 6,
+  ownedSkins: ["sword_default", "bow_default", "blaster_default"],
+  equippedSkins: { sword: "sword_default", bow: "bow_default", blaster: "blaster_default" },
+  achievements: {}, achievementsUnlocked: {},
+  settings: { sfx: true, volume: 80 },
+};
+
+// ---------------- SFX ----------------
+function useSfx(enabledRef, volumeRef) {
+  const ctxRef = useRef(null);
+  const ensure = () => {
+    if (!ctxRef.current) { const AC = window.AudioContext || window.webkitAudioContext; if (AC) ctxRef.current = new AC(); }
+    return ctxRef.current;
+  };
+  const tone = useCallback((freq, dur, type = "sine", peak = 0.18, glide = 0) => {
+    if (!enabledRef.current) return;
+    const c = ensure(); if (!c) return;
+    const o = c.createOscillator(), g = c.createGain();
+    o.type = type; o.frequency.setValueAtTime(freq, c.currentTime);
+    if (glide) o.frequency.exponentialRampToValueAtTime(Math.max(20, freq + glide), c.currentTime + dur);
+    g.gain.setValueAtTime(0, c.currentTime);
+    g.gain.linearRampToValueAtTime(peak * (volumeRef.current / 100), c.currentTime + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.001, c.currentTime + dur);
+    o.connect(g); g.connect(c.destination); o.start(); o.stop(c.currentTime + dur + 0.02);
+  }, [enabledRef, volumeRef]);
+  return {
+    coin: () => { tone(1100, 0.12, "triangle", 0.15, 400); setTimeout(() => tone(1500, 0.1, "triangle", 0.1, 200), 60); },
+    crystal: () => { tone(900, 0.18, "sine", 0.16, 700); setTimeout(() => tone(1400, 0.18, "sine", 0.12, 500), 90); },
+    swordSwing: () => tone(280, 0.1, "sawtooth", 0.12, -120),
+    bowShot: () => tone(500, 0.12, "triangle", 0.14, 300),
+    blasterShot: () => tone(800, 0.08, "square", 0.1, 600),
+    hit: () => tone(140, 0.18, "sawtooth", 0.16, -60),
+    hurt: () => tone(180, 0.22, "sawtooth", 0.18, -90),
+    enemyDown: () => tone(300, 0.25, "square", 0.14, -180),
+    bossHit: () => tone(90, 0.2, "sawtooth", 0.2, -30),
+    button: () => tone(700, 0.06, "sine", 0.1, 120),
+    achievement: () => { tone(700, 0.12, "triangle", 0.16, 0); setTimeout(() => tone(880, 0.12, "triangle", 0.16, 0), 100); setTimeout(() => tone(1100, 0.18, "triangle", 0.18, 0), 200); },
+    checkpoint: () => { tone(600, 0.15, "sine", 0.14, 300); setTimeout(() => tone(900, 0.2, "sine", 0.14, 200), 120); },
+    victory: () => [0, 140, 280, 420].forEach((t, i) => setTimeout(() => tone(523 * (1 + i * 0.25), 0.3, "triangle", 0.16, 0), t)),
+    sprint: () => tone(340, 0.08, "triangle", 0.08, 80),
+    missionComplete: () => { tone(523, 0.15, "triangle", 0.16, 0); setTimeout(() => tone(659, 0.15, "triangle", 0.16, 0), 130); setTimeout(() => tone(783, 0.22, "triangle", 0.18, 0), 260); },
+  };
+}
+
+// ---------------- World generation ----------------
+function genWorld() {
+  const tiles = [];
+  for (let y = 0; y < MAP_SIZE; y++) {
+    const row = [];
+    for (let x = 0; x < MAP_SIZE; x++) {
+      const n = hashNoise(Math.floor(x / 4), Math.floor(y / 4));
+      let biome = "grass";
+      const cx = MAP_SIZE / 2, cy = MAP_SIZE / 2;
+      const distFromCenter = Math.hypot(x - cx, y - cy);
+      if (distFromCenter > 24) biome = n > 0.5 ? "stone" : "sand";
+      else if (n > 0.85) biome = "water";
+      else if (n > 0.7) biome = "path";
+      row.push({ biome, variant: Math.floor(hashNoise(x * 2, y * 2) * 4) });
+    }
+    tiles.push(row);
+  }
+
+  const trees = [];
+  for (let i = 0; i < 220; i++) {
+    const x = rand(2, MAP_SIZE - 2), y = rand(2, MAP_SIZE - 2);
+    if (Math.hypot(x - MAP_SIZE / 2, y - MAP_SIZE / 2) < 6) continue; // clear village center
+    trees.push({ x, y, variant: Math.floor(rand(0, 3)), scale: rand(0.85, 1.25) });
+  }
+  const rocks = [];
+  for (let i = 0; i < 60; i++) {
+    rocks.push({ x: rand(2, MAP_SIZE - 2), y: rand(2, MAP_SIZE - 2), scale: rand(0.8, 1.3) });
+  }
+  const buildings = [];
+  const villageCenter = { x: MAP_SIZE / 2, y: MAP_SIZE / 2 };
+  const buildingSpots = [
+    [-4, -3], [3, -4], [-5, 2], [4, 3], [0, -5], [-2, 4], [5, -1],
+  ];
+  buildingSpots.forEach(([dx, dy], i) => {
+    buildings.push({
+      x: villageCenter.x + dx * 2.2, y: villageCenter.y + dy * 2.2,
+      w: rand(54, 78), h: rand(50, 70),
+      roof: ["#7d2fb5", "#1aa68f", "#c98f1f", "#b53a3a"][i % 4],
+      wall: ["#3a2a1a", "#2a3a3a", "#3a3220"][i % 3],
+      isShop: i === 0,
+    });
+  });
+
+  const coins = [];
+  for (let i = 0; i < 24; i++) coins.push({ id: "c" + i, x: rand(3, MAP_SIZE - 3), y: rand(3, MAP_SIZE - 3), type: "coin", taken: false, phase: rand(0, 6) });
+  const crystals = [];
+  for (let i = 0; i < 6; i++) crystals.push({ id: "x" + i, x: rand(3, MAP_SIZE - 3), y: rand(3, MAP_SIZE - 3), type: "crystal", taken: false, phase: rand(0, 6) });
+
+  const pois = [
+    { id: "poi1", x: 8, y: 8, name: "Ancient Shrine", discovered: false },
+    { id: "poi2", x: MAP_SIZE - 8, y: 10, name: "Hidden Grove", discovered: false },
+    { id: "poi3", x: 10, y: MAP_SIZE - 8, name: "Old Watchtower", discovered: false },
+    { id: "poi4", x: MAP_SIZE - 10, y: MAP_SIZE - 10, name: "Forgotten Ruins", discovered: false },
+  ];
+
+  const enemies = [];
+  const enemyTypes = ["grunt", "grunt", "grunt", "archer", "archer", "grunt", "archer", "grunt"];
+  for (let i = 0; i < enemyTypes.length; i++) {
+    const x = rand(6, MAP_SIZE - 6), y = rand(6, MAP_SIZE - 6);
+    if (Math.hypot(x - villageCenter.x, y - villageCenter.y) < 7) continue;
+    enemies.push(makeEnemy("e" + i, enemyTypes[i], x, y));
+  }
+
+  // ---- Bandit Camp: a cluster of enemies guarding a camp marker ----
+  const campCenter = { x: 18, y: 42 };
+  const campEnemies = [];
+  const campLayout = [
+    [0, 0, "grunt"], [2, -1, "grunt"], [-2, 1, "archer"], [1, 2, "grunt"], [-1, -2, "archer"],
+  ];
+  campLayout.forEach(([dx, dy, type], i) => {
+    campEnemies.push(makeEnemy("camp_e" + i, type, campCenter.x + dx, campCenter.y + dy, { campId: "bandit_camp" }));
+  });
+  const banditCamp = { id: "bandit_camp", x: campCenter.x, y: campCenter.y, r: 5, name: "Bandit Camp", cleared: false, enemyIds: campEnemies.map((e) => e.id) };
+  enemies.push(...campEnemies);
+
+  // ---- Alpha Wolf: roaming mini-boss ----
+  const alphaWolf = {
+    id: "alpha_wolf", type: "miniboss", name: "Alpha Wolf", x: 44, y: 16, home: { x: 44, y: 16 },
+    state: "patrol", alertTimer: 0, attackCD: 0, dir: 0, walkPhase: 0,
+    hp: 160, maxHp: 160, alive: true, patrolTarget: { x: 44, y: 16 }, patrolTimer: 0,
+    speed: 2.4, detectRange: 7, attackRange: 1.5, damage: 22, flash: 0,
+  };
+  enemies.push(alphaWolf);
+
+  // ---- Crystal Tower: stationary structure, spawns enemies until destroyed ----
+  const crystalTower = {
+    id: "crystal_tower", x: 46, y: 46, hp: 220, maxHp: 220, destroyed: false,
+    spawnCD: 4, spawnedIds: [],
+  };
+
+  // ---- Gang Leader: elite guarding the approach to the boss arena ----
+  const gangLeader = {
+    id: "gang_leader", type: "elite", name: "Gang Leader Korrath", x: MAP_SIZE - 14, y: MAP_SIZE - 10,
+    home: { x: MAP_SIZE - 14, y: MAP_SIZE - 10 }, state: "patrol", alertTimer: 0, attackCD: 0, dir: 0, walkPhase: 0,
+    hp: 130, maxHp: 130, alive: true, patrolTarget: { x: MAP_SIZE - 14, y: MAP_SIZE - 10 }, patrolTimer: 0,
+    speed: 2, detectRange: 6, attackRange: 1.4, damage: 18, flash: 0,
+  };
+  enemies.push(gangLeader);
+
+  const checkpoints = [
+    { x: villageCenter.x, y: villageCenter.y, triggered: true },
+    { x: MAP_SIZE - 12, y: 12, triggered: false },
+    { x: 12, y: MAP_SIZE - 12, triggered: false },
+  ];
+  const bossArena = { x: MAP_SIZE - 6, y: MAP_SIZE - 6, r: 9 };
+
+  // ---- Village Defense: a trigger the player activates to start the wave event ----
+  const villageDefense = {
+    started: false, completed: false, failed: false, villageHp: 100, maxVillageHp: 100,
+    wave: 0, totalWaves: 3, waveTimer: 0, spawnCD: 0, activeIds: [],
+    triggerPos: { x: villageCenter.x, y: villageCenter.y + 3 },
+  };
+
+  // ---- Escort: Maren walks a fixed route once the wave defense is cleared ----
+  const escortRoute = [
+    { x: villageCenter.x, y: villageCenter.y + 4 },
+    { x: villageCenter.x + 8, y: MAP_SIZE - 18 },
+    { x: villageCenter.x + 18, y: MAP_SIZE - 14 },
+    { x: MAP_SIZE - 12, y: 12 }, // old watchtower checkpoint
+  ];
+  const escort = {
+    active: false, completed: false, failed: false, started: false,
+    x: escortRoute[0].x, y: escortRoute[0].y, routeIndex: 0, route: escortRoute,
+    hp: 100, maxHp: 100, dir: 2, walkPhase: 0, ambushSpawned: [false, false, false],
+    triggerPos: { x: villageCenter.x, y: villageCenter.y + 4 },
+  };
+
+  return {
+    tiles, trees, rocks, buildings, coins, crystals, pois, enemies, checkpoints, bossArena, villageCenter,
+    banditCamp, alphaWolf, crystalTower, gangLeader, villageDefense, escort,
+  };
+}
+
+function makeEnemy(id, type, x, y, extra = {}) {
+  return {
+    id, type, x, y, home: { x, y },
+    state: "patrol", alertTimer: 0, attackCD: 0, dir: 0, walkPhase: 0,
+    hp: type === "archer" ? 40 : 55, maxHp: type === "archer" ? 40 : 55,
+    alive: true, patrolTarget: { x, y }, patrolTimer: 0,
+    speed: type === "archer" ? 1.4 : 1.8,
+    detectRange: type === "archer" ? 6 : 4.5,
+    attackRange: type === "archer" ? 5 : 1.2,
+    flash: 0, ...extra,
+  };
+}
+
+// ============================================================
+// MAIN COMPONENT
+// ============================================================
+export default function NeroxGame() {
+  const [screen, setScreen] = useState("boot");
+  const [save, setSave] = useState(() => JSON.parse(JSON.stringify(DEFAULT_SAVE)));
+  const [missions, setMissions] = useState(freshMissions());
+  const [toasts, setToasts] = useState([]);
+  const [achPopup, setAchPopup] = useState(null);
+  const [missionPopup, setMissionPopup] = useState(null);
+  const [hud, setHud] = useState({ health: 100, stamina: 100, coins: 0, crystals: 0, weapon: "sword", boss: null });
+  const [resultData, setResultData] = useState(null);
+  const [loadPct, setLoadPct] = useState(0);
+  const [shopTab, setShopTab] = useState("sword");
+  const [saveLoaded, setSaveLoaded] = useState(false);
+  const [villagePrompt, setVillagePrompt] = useState(false);
+  const [escortPrompt, setEscortPrompt] = useState(false);
+
+  const sfxEnabledRef = useRef(true);
+  const volumeRef = useRef(80);
+  const sfx = useSfx(sfxEnabledRef, volumeRef);
+
+  const canvasRef = useRef(null);
+  const worldRef = useRef(null);
+  const playerRef = useRef(null);
+  const camRef = useRef({ x: MAP_SIZE / 2, y: MAP_SIZE / 2 });
+  const inputRef = useRef({ joy: { x: 0, y: 0 }, attackQueued: false, sprintHeld: false });
+  const particlesRef = useRef([]);
+  const projectilesRef = useRef([]);
+  const runRef = useRef({ coins: 0, crystals: 0, defeated: 0, paused: false, boss: null, weaponsUsed: new Set(), gateOpen: false });
+  const missionsRef = useRef(missions);
+  missionsRef.current = missions;
+  const saveRef = useRef(save);
+  saveRef.current = save;
+  const rafRef = useRef(null);
+
+  useEffect(() => { sfxEnabledRef.current = save.settings.sfx; volumeRef.current = save.settings.volume; }, [save.settings.sfx, save.settings.volume]);
+
+  // ---------------- Load save from persistent storage on boot ----------------
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const result = await window.storage.get("nerox-save", false);
+        if (!cancelled && result && result.value) {
+          const parsed = JSON.parse(result.value);
+          setSave((s) => ({ ...DEFAULT_SAVE, ...parsed, settings: { ...DEFAULT_SAVE.settings, ...(parsed.settings || {}) } }));
+        }
+      } catch (e) {
+        // No existing save yet — fine, we start fresh.
+      }
+      try {
+        const missionResult = await window.storage.get("nerox-missions", false);
+        if (!cancelled && missionResult && missionResult.value) {
+          setMissions(JSON.parse(missionResult.value));
+        }
+      } catch (e) {
+        // No existing mission save yet — fine, defaults already set.
+      }
+      if (!cancelled) setSaveLoaded(true);
+    })();
+    return () => { cancelled = true; };
+  }, []);
+
+  // Boot loading animation, gated on save actually being loaded first
+  useEffect(() => {
+    if (!saveLoaded) return;
+    let pct = 0;
+    const interval = setInterval(() => {
+      pct += 14 + Math.random() * 18;
+      if (pct >= 100) { pct = 100; clearInterval(interval); setTimeout(() => setScreen("menu"), 200); }
+      setLoadPct(pct);
+    }, 110);
+    return () => clearInterval(interval);
+  }, [saveLoaded]);
+
+  // Persist save whenever it changes (debounced via microtask is fine for this scale)
+  useEffect(() => {
+    if (!saveLoaded) return;
+    window.storage.set("nerox-save", JSON.stringify(save), false).catch(() => {});
+  }, [save, saveLoaded]);
+  useEffect(() => {
+    if (!saveLoaded) return;
+    window.storage.set("nerox-missions", JSON.stringify(missions), false).catch(() => {});
+  }, [missions, saveLoaded]);
+
+  function toast(msg, icon) {
+    const id = Math.random().toString(36).slice(2);
+    setToasts((t) => [...t, { id, msg, icon }]);
+    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 2600);
+  }
+  function showAchievement(name, desc) {
+    sfx.achievement();
+    setAchPopup({ name, desc });
+    setTimeout(() => setAchPopup(null), 3600);
+  }
+  function bumpAchievement(id, amount = 1) {
+    setSave((s) => {
+      if (s.achievementsUnlocked[id]) return s;
+      const next = { ...s, achievements: { ...s.achievements, [id]: (s.achievements[id] || 0) + amount } };
+      const def = ACHIEVEMENTS.find((a) => a.id === id);
+      if (def && next.achievements[id] >= def.goal) {
+        next.achievementsUnlocked = { ...next.achievementsUnlocked, [id]: true };
+        showAchievement(def.name, def.desc);
+      }
+      return next;
+    });
+  }
+  function bumpMission(id, amount = 1) {
+    setMissions((ms) => {
+      const updated = ms.map((m) => {
+        if (m.id !== id || m.done || m.locked) return m;
+        const progress = Math.min(m.goal, m.progress + amount);
+        const done = progress >= m.goal;
+        if (done && !m.done) { sfx.missionComplete(); setMissionPopup(m); setTimeout(() => setMissionPopup(null), 3800); }
+        return { ...m, progress, done };
+      });
+      // Unlock any mission whose prerequisites are now all complete.
+      return updated.map((m) => {
+        if (!m.locked || !m.requires) return m;
+        const allDone = m.requires.every((reqId) => {
+          const req = updated.find((x) => x.id === reqId);
+          return req && req.done;
+        });
+        if (allDone) { toast(`New mission unlocked: ${m.title}`, "📜"); return { ...m, locked: false }; }
+        return m;
+      });
+    });
+  }
+  function claimMission(id) {
+    const m = missionsRef.current.find((x) => x.id === id);
+    if (!m || !m.done || m.claimed) return;
+    sfx.coin();
+    setSave((s) => ({ ...s, coins: s.coins + (m.reward.coins || 0), crystals: s.crystals + (m.reward.crystals || 0) }));
+    setMissions((ms) => ms.map((x) => x.id === id ? { ...x, claimed: true } : x));
+    toast(`Mission reward claimed!`, "🎁");
+  }
+
+  function spawnParticles(x, y, count, opts) {
+    for (let i = 0; i < count; i++) {
+      particlesRef.current.push(makeParticle(x, y, {
+        vx: rand(-1.5, 1.5), vy: rand(-1.5, 1.5), vz: rand(1, 3), gravity: 6, life: rand(0.3, 0.6), ...opts,
+      }));
+    }
+  }
+
+  // ---------------- Start run ----------------
+  function startGame() {
+    const w = genWorld();
+    worldRef.current = w;
+    const start = w.checkpoints[0];
+    playerRef.current = {
+      x: start.x, y: start.y, dir: 2, walkPhase: 0, attackPhase: null,
+      vx: 0, vy: 0, health: 100, maxHealth: 100, stamina: 100, maxStamina: 100,
+      invincible: 0, attackCooldown: 0, hurtFlash: 0, weapon: "sword",
+      checkpoint: { x: start.x, y: start.y },
+    };
+    particlesRef.current = [];
+    projectilesRef.current = [];
+    runRef.current = { coins: 0, crystals: 0, defeated: 0, paused: false, boss: null, weaponsUsed: new Set(["sword"]), gateOpen: false };
+    setHud({ health: 100, stamina: 100, coins: 0, crystals: 0, weapon: "sword", boss: null, village: null, escort: null });
+    setVillagePrompt(false);
+    setEscortPrompt(false);
+    setScreen("playing");
+  }
+
+  function respawn() {
+    const p = playerRef.current;
+    p.x = p.checkpoint.x; p.y = p.checkpoint.y; p.health = p.maxHealth; p.invincible = 1.2;
+  }
+
+  function onCollect(item) {
+    item.taken = true;
+    if (item.type === "coin") {
+      setSave((s) => ({ ...s, coins: s.coins + 6 }));
+      runRef.current.coins += 6;
+      sfx.coin();
+      spawnParticles(item.x, item.y, 6, { color: COLORS.gold, size: 3 });
+    } else {
+      setSave((s) => ({ ...s, crystals: s.crystals + 1 }));
+      runRef.current.crystals += 1;
+      sfx.crystal();
+      spawnParticles(item.x, item.y, 8, { color: COLORS.cyan, size: 4 });
+    }
+  }
+
+  function discoverPoi(poi) {
+    poi.discovered = true;
+    sfx.checkpoint();
+    bumpAchievement("explore_4", 1);
+    toast(`Discovered: ${poi.name}`, "🗺️");
+    setSave((s) => ({ ...s, coins: s.coins + 30 }));
+  }
+
+  function spawnBoss() {
+    const arena = worldRef.current.bossArena;
+    runRef.current.boss = { x: arena.x, y: arena.y, hp: 400, maxHp: 400, t: 0, attackCD: 0, state: "idle", dir: 2 };
+  }
+  function damageBoss(amount) {
+    const b = runRef.current.boss;
+    if (!b) return;
+    b.hp = Math.max(0, b.hp - amount);
+    sfx.bossHit();
+    spawnParticles(b.x, b.y, 5, { color: COLORS.violet, size: 5 });
+    if (b.hp <= 0) {
+      runRef.current.boss = null;
+      bumpAchievement("boss_1", 1);
+      bumpMission("m_boss", 1);
+      onVictory();
+    }
+  }
+  function damagePlayer(amount) {
+    const p = playerRef.current;
+    if (p.invincible > 0) return;
+    p.health = Math.max(0, p.health - amount);
+    p.invincible = 0.8; p.hurtFlash = 0.3;
+    sfx.hurt();
+    if (p.health <= 0) onDeath();
+  }
+  function onDeath() {
+    runRef.current.paused = true;
+    setResultData({ icon: "💀", title: "DEFEATED", sub: "You were overwhelmed... try again!", coins: 0, crystals: 0, isDeath: true });
+    setScreen("result");
+  }
+  function onVictory() {
+    runRef.current.paused = true;
+    sfx.victory();
+    setSave((s) => {
+      let { level, xp } = s;
+      xp += 300;
+      if (xp >= level * 250) { level += 1; xp = 0; toast(`Level up! Now level ${level}`, "⭐"); }
+      return { ...s, level, xp };
+    });
+    setResultData({ icon: "🏆", title: "VICTORY", sub: "Shadow Guardian defeated — the realm is safe!", coins: runRef.current.coins, crystals: runRef.current.crystals, isDeath: false });
+    setScreen("result");
+  }
+
+  function fireWeapon() {
+    const p = playerRef.current;
+    const weaponDef = WEAPONS[p.weapon];
+    if (p.attackCooldown > 0) return;
+    p.attackCooldown = weaponDef.cooldown;
+    p.attackPhase = 0;
+    runRef.current.weaponsUsed.add(p.weapon);
+    if (runRef.current.weaponsUsed.size >= 3) bumpAchievement("weapon_switch", 3);
+
+    const facingAngles = [Math.PI * 1.5, Math.PI * 1.75, 0, Math.PI * 0.25, Math.PI * 0.5, Math.PI * 0.75, Math.PI, Math.PI * 1.25];
+    const angle = facingAngles[p.dir];
+
+    if (weaponDef.type === "melee") {
+      sfx.swordSwing();
+      spawnParticles(p.x + Math.cos(angle) * 0.8, p.y + Math.sin(angle) * 0.8, 4, { color: "#fff", size: 3, life: 0.2 });
+      const w = worldRef.current;
+      w.enemies.forEach((en) => { if (en.alive && dist(en, p) < weaponDef.range) applyDamageToEnemy(en, weaponDef.damage); });
+      const b = runRef.current.boss;
+      if (b && dist(b, p) < weaponDef.range + 0.6) damageBoss(weaponDef.damage);
+      const tower = w.crystalTower;
+      if (tower && !tower.destroyed && dist(tower, p) < weaponDef.range + 0.6) damageTower(weaponDef.damage);
+    } else {
+      if (p.weapon === "bow") sfx.bowShot(); else sfx.blasterShot();
+      projectilesRef.current.push({
+        x: p.x, y: p.y, vx: Math.cos(angle) * weaponDef.speed, vy: Math.sin(angle) * weaponDef.speed,
+        damage: weaponDef.damage, range: weaponDef.range, traveled: 0, type: p.weapon,
+      });
+    }
+  }
+
+  function applyDamageToEnemy(en, amount) {
+    en.hp -= amount;
+    en.flash = 0.15;
+    spawnParticles(en.x, en.y, 4, { color: "#ff6b6b", size: 3, life: 0.25 });
+    if (en.hp <= 0 && en.alive) {
+      en.alive = false;
+      runRef.current.defeated++;
+      sfx.enemyDown();
+      bumpAchievement("enemies_15", 1);
+
+      const w = worldRef.current;
+      const reward = en.type === "miniboss" ? 60 : en.type === "elite" ? 80 : 18;
+      setSave((s) => ({ ...s, coins: s.coins + reward }));
+      runRef.current.coins += reward;
+
+      if (en.campId === "bandit_camp") {
+        const camp = w.banditCamp;
+        const allDown = camp.enemyIds.every((id) => {
+          const member = w.enemies.find((e) => e.id === id);
+          return member && !member.alive;
+        });
+        if (allDown && !camp.cleared) {
+          camp.cleared = true;
+          bumpMission("m_camp", 1);
+          bumpAchievement("camp_cleared", 1);
+          toast("Bandit Camp cleared!", "🏴");
+        } else {
+          toast(`Raider defeated (${camp.enemyIds.filter((id) => { const m = w.enemies.find((e) => e.id === id); return m && !m.alive; }).length}/${camp.enemyIds.length})`, "⚔️");
+        }
+      } else if (en.id === "alpha_wolf") {
+        bumpMission("m_wolf", 1);
+        bumpAchievement("wolf_slain", 1);
+        toast("Alpha Wolf defeated!", "🐺");
+      } else if (en.id === "gang_leader") {
+        bumpMission("m_leader", 1);
+        bumpAchievement("leader_slain", 1);
+        toast("Gang Leader Korrath has fallen!", "💀");
+      } else {
+        toast(`Enemy defeated! +${reward} coins`, "⚔️");
+      }
+    } else {
+      en.state = "alert"; en.alertTimer = 3;
+    }
+  }
+
+  function damageTower(amount) {
+    const tower = worldRef.current.crystalTower;
+    if (tower.destroyed) return;
+    tower.hp = Math.max(0, tower.hp - amount);
+    sfx.bossHit();
+    spawnParticles(tower.x, tower.y, 4, { color: COLORS.violet, size: 4, life: 0.25 });
+    if (tower.hp <= 0) {
+      tower.destroyed = true;
+      bumpMission("m_tower", 1);
+      bumpAchievement("tower_destroyed", 1);
+      toast("Crystal Tower destroyed!", "🗼");
+      setSave((s) => ({ ...s, coins: s.coins + 50 }));
+    }
+  }
+
+  // ---- Village Defense: wave-survival event ----
+  function updateVillageDefense(dt, w, p) {
+    const vd = w.villageDefense;
+    if (vd.completed) return;
+
+    if (vd.failed) {
+      // Allow retrying: reset once the player steps away from the trigger point,
+      // so a failed defense doesn't permanently lock the mission chain.
+      vd.retryTimer = (vd.retryTimer || 0) + dt;
+      if (vd.retryTimer > 2 && dist(p, vd.triggerPos) > 4) {
+        vd.failed = false; vd.started = false; vd.wave = 0; vd.waveTimer = 0;
+        vd.villageHp = vd.maxVillageHp; vd.activeIds = []; vd.retryTimer = 0;
+      }
+      return;
+    }
+
+    if (!vd.started) {
+      if (dist(p, vd.triggerPos) < 2) {
+        setVillagePrompt(true);
+      } else {
+        setVillagePrompt(false);
+      }
+      return;
+    }
+
+    // Damage to village: any alive wave enemy that reaches the village center chips village HP
+    vd.activeIds.forEach((id) => {
+      const en = w.enemies.find((e) => e.id === id);
+      if (en && en.alive && dist(en, w.villageCenter) < 1.5) {
+        vd.villageHp = Math.max(0, vd.villageHp - 14 * dt);
+      }
+    });
+    if (vd.villageHp <= 0 && !vd.failed) {
+      vd.failed = true;
+      vd.activeIds.forEach((id) => { const en = w.enemies.find((e) => e.id === id); if (en) en.alive = false; });
+      toast("The village has fallen... defense failed.", "💔");
+      return;
+    }
+
+    const aliveCount = vd.activeIds.filter((id) => { const e = w.enemies.find((x) => x.id === id); return e && e.alive; }).length;
+    if (aliveCount === 0) {
+      vd.waveTimer -= dt;
+      if (vd.wave === 0 || vd.waveTimer <= 0) {
+        vd.wave += 1;
+        if (vd.wave > vd.totalWaves) {
+          vd.completed = true;
+          sfx.missionComplete();
+          bumpMission("m_wave", 1);
+          bumpAchievement("village_defended", 1);
+          toast("Village successfully defended!", "🛡️");
+          return;
+        }
+        toast(`Wave ${vd.wave}/${vd.totalWaves} incoming!`, "⚠️");
+        const count = 2 + vd.wave;
+        const newIds = [];
+        for (let i = 0; i < count; i++) {
+          const ang = rand(0, Math.PI * 2);
+          const r = 9 + rand(0, 3);
+          const x = clamp(w.villageCenter.x + Math.cos(ang) * r, 1, MAP_SIZE - 1);
+          const y = clamp(w.villageCenter.y + Math.sin(ang) * r, 1, MAP_SIZE - 1);
+          const id = "wave_e_" + vd.wave + "_" + i;
+          w.enemies.push(makeEnemy(id, Math.random() < 0.35 ? "archer" : "grunt", x, y, { isWaveEnemy: true }));
+          newIds.push(id);
+        }
+        vd.activeIds = newIds;
+        vd.waveTimer = 30;
+      }
+    }
+  }
+
+  // ---- Escort: Maren walks a fixed route; ambushes trigger at set points ----
+  function updateEscort(dt, w, p) {
+    const es = w.escort;
+    if (es.completed) return;
+
+    if (es.failed) {
+      // Allow retrying: reset Maren back to her starting point once the player
+      // steps away, so one failed escort doesn't permanently lock the chain.
+      es.retryTimer = (es.retryTimer || 0) + dt;
+      if (es.retryTimer > 2 && dist(p, es.route[0]) > 4) {
+        es.failed = false; es.started = false; es.routeIndex = 0;
+        es.x = es.route[0].x; es.y = es.route[0].y;
+        es.hp = es.maxHp; es.ambushSpawned = es.ambushSpawned.map(() => false); es.retryTimer = 0;
+      }
+      return;
+    }
+
+    if (!es.started) {
+      if (dist(p, es.triggerPos) < 2) {
+        setEscortPrompt(true);
+      } else {
+        setEscortPrompt(false);
+      }
+      return;
+    }
+
+    if (es.hp <= 0) {
+      es.failed = true;
+      toast("Maren did not survive the journey...", "💔");
+      return;
+    }
+
+    const target = es.route[es.routeIndex];
+    const d = dist(es, target);
+    if (d < 1) {
+      es.routeIndex += 1;
+      if (es.routeIndex >= es.route.length) {
+        es.completed = true;
+        sfx.missionComplete();
+        bumpMission("m_escort", 1);
+        bumpAchievement("escort_complete", 1);
+        toast("Maren reached the watchtower safely!", "🧭");
+        return;
+      }
+    } else {
+      const ang = Math.atan2(target.y - es.y, target.x - es.x);
+      es.x += Math.cos(ang) * 1.7 * dt;
+      es.y += Math.sin(ang) * 1.7 * dt;
+      es.dir = Math.round(((ang + Math.PI * 2) % (Math.PI * 2)) / (Math.PI / 4)) % 8;
+      es.walkPhase = (es.walkPhase + dt * 3) % 1;
+    }
+
+    // Ambush triggers: once per route segment, the first time Maren gets near its midpoint
+    const segIdx = es.routeIndex;
+    if (segIdx < es.ambushSpawned.length && !es.ambushSpawned[segIdx]) {
+      const segStart = segIdx === 0 ? es.route[0] : es.route[segIdx - 1];
+      const segEnd = es.route[segIdx];
+      const mid = { x: (segStart.x + segEnd.x) / 2, y: (segStart.y + segEnd.y) / 2 };
+      if (dist(es, mid) < 3) {
+        es.ambushSpawned[segIdx] = true;
+        toast("Ambush! Protect Maren!", "⚔️");
+        for (let i = 0; i < 3; i++) {
+          const ang = rand(0, Math.PI * 2);
+          const x = clamp(es.x + Math.cos(ang) * 3, 1, MAP_SIZE - 1);
+          const y = clamp(es.y + Math.sin(ang) * 3, 1, MAP_SIZE - 1);
+          w.enemies.push(makeEnemy("ambush_" + segIdx + "_" + i, "grunt", x, y, { isAmbusher: true, targetEscort: true }));
+        }
+      }
+    }
+
+    // Ambushers prioritize attacking Maren if she's closer than the player
+    w.enemies.forEach((en) => {
+      if (!en.alive || !en.targetEscort) return;
+      const dToEscort = dist(en, es);
+      const dToPlayer = dist(en, p);
+      if (dToEscort < dToPlayer && dToEscort < en.detectRange * 1.5) {
+        if (dToEscort < en.attackRange) {
+          en.attackCD -= dt;
+          if (en.attackCD <= 0) { en.attackCD = 1.2; es.hp = Math.max(0, es.hp - 10); }
+        } else {
+          moveToward(en, es, en.speed, dt);
+        }
+      }
+    });
+  }
+
+  function startVillageDefense() {
+    const vd = worldRef.current.villageDefense;
+    vd.started = true; vd.wave = 0; vd.waveTimer = 0; vd.activeIds = [];
+    setVillagePrompt(false);
+    sfx.checkpoint();
+    toast("Defend the village! Wave 1 incoming shortly...", "🛡️");
+  }
+  function startEscort() {
+    const es = worldRef.current.escort;
+    es.started = true;
+    setEscortPrompt(false);
+    sfx.checkpoint();
+    toast("Escort started — stay close to Maren", "🧭");
+  }
+
+  // ---------------- Game loop ----------------
+  useEffect(() => {
+    if (screen !== "playing") return;
+    let last = performance.now();
+    function loop(now) {
+      rafRef.current = requestAnimationFrame(loop);
+      const dt = Math.min((now - last) / 1000, 0.05);
+      last = now;
+      if (!runRef.current.paused) update(dt);
+      draw();
+    }
+    rafRef.current = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(rafRef.current);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [screen]);
+
+  function update(dt) {
+    const p = playerRef.current, w = worldRef.current, input = inputRef.current;
+    if (p.invincible > 0) p.invincible -= dt;
+    if (p.hurtFlash > 0) p.hurtFlash -= dt;
+    if (p.attackCooldown > 0) p.attackCooldown -= dt;
+    if (p.attackPhase !== null) { p.attackPhase += dt * 3.2; if (p.attackPhase > 1) p.attackPhase = null; }
+
+    let mx = input.joy.x, my = input.joy.y;
+    const len = Math.hypot(mx, my);
+    if (len > 1) { mx /= len; my /= len; }
+    const sprinting = input.sprintHeld && p.stamina > 0 && len > 0.1;
+    const speed = (sprinting ? 5.2 : 3.1) * dt;
+    if (sprinting) { p.stamina = Math.max(0, p.stamina - dt * 26); if (Math.random() < 0.03) sfx.sprint(); }
+    else p.stamina = Math.min(p.maxStamina, p.stamina + dt * 16);
+
+    if (len > 0.08) {
+      p.x = clamp(p.x + mx * speed, 1, MAP_SIZE - 1);
+      p.y = clamp(p.y + my * speed, 1, MAP_SIZE - 1);
+      const moveAngle = Math.atan2(my, mx);
+      p.dir = Math.round(((moveAngle + Math.PI * 2) % (Math.PI * 2)) / (Math.PI / 4)) % 8;
+      p.walkPhase = (p.walkPhase + dt * 3.4) % 1;
+    } else {
+      p.walkPhase = 0;
+    }
+
+    if (input.attackQueued) { input.attackQueued = false; fireWeapon(); }
+
+    // collectibles
+    [...w.coins, ...w.crystals].forEach((item) => {
+      if (item.taken) return;
+      item.phase += dt * 2;
+      if (dist(item, p) < 0.6) onCollect(item);
+    });
+    // POIs
+    w.pois.forEach((poi) => { if (!poi.discovered && dist(poi, p) < 1.5) discoverPoi(poi); });
+    // checkpoints
+    w.checkpoints.forEach((cp) => {
+      if (cp.triggered) return;
+      if (dist(cp, p) < 1.2) { cp.triggered = true; p.checkpoint = { x: cp.x, y: cp.y }; sfx.checkpoint(); toast("Checkpoint reached", "🚩"); }
+    });
+
+    // projectiles
+    projectilesRef.current = projectilesRef.current.filter((proj) => {
+      proj.x += proj.vx * dt; proj.y += proj.vy * dt; proj.traveled += Math.hypot(proj.vx, proj.vy) * dt;
+      if (proj.traveled > proj.range) return false;
+      let hit = false;
+      w.enemies.forEach((en) => { if (en.alive && !hit && dist(en, proj) < 0.5) { applyDamageToEnemy(en, proj.damage); hit = true; } });
+      const b = runRef.current.boss;
+      if (b && !hit && dist(b, proj) < 0.8) { damageBoss(proj.damage); hit = true; }
+      const tower = w.crystalTower;
+      if (tower && !tower.destroyed && !hit && dist(tower, proj) < 0.8) { damageTower(proj.damage); hit = true; }
+      if (hit) { spawnParticles(proj.x, proj.y, 4, { color: proj.type === "bow" ? "#8a6a2f" : COLORS.cyan, size: 3, life: 0.2 }); }
+      return !hit;
+    });
+
+    // enemy AI — state machine: patrol -> alert -> chase -> attack
+    w.enemies.forEach((en) => {
+      if (!en.alive) return;
+      if (en.flash > 0) en.flash -= dt;
+      const d = dist(en, p);
+      // Ambushers escorting-target Maren instead of the player when she's closer —
+      // skip the normal player-chase state machine for them in that case so movement
+      // and attacks aren't driven from two places at once.
+      const escortState = w.escort;
+      const huntingMaren = en.targetEscort && escortState.started && !escortState.completed && !escortState.failed && dist(en, escortState) < d;
+      if (huntingMaren) {
+        en.walkPhase = (en.walkPhase + dt * 3) % 1;
+        return;
+      }
+
+      if (en.state === "patrol") {
+        en.patrolTimer -= dt;
+        if (en.patrolTimer <= 0) {
+          en.patrolTarget = { x: en.home.x + rand(-3, 3), y: en.home.y + rand(-3, 3) };
+          en.patrolTimer = rand(2, 4);
+        }
+        moveToward(en, en.patrolTarget, en.speed * 0.5, dt);
+        if (d < en.detectRange) { en.state = "chase"; }
+      } else if (en.state === "alert") {
+        en.alertTimer -= dt;
+        if (en.alertTimer <= 0) en.state = d < en.detectRange ? "chase" : "patrol";
+        if (d < en.detectRange) en.state = "chase";
+      } else if (en.state === "chase") {
+        if (d > en.detectRange * 1.8) { en.state = "patrol"; en.patrolTimer = 0; }
+        else if (d < en.attackRange) { en.state = "attack"; }
+        else moveToward(en, p, en.speed, dt);
+      } else if (en.state === "attack") {
+        en.attackCD -= dt;
+        if (d > en.attackRange * 1.3) { en.state = "chase"; }
+        else if (en.attackCD <= 0) {
+          en.attackCD = en.type === "archer" ? 1.6 : 1.1;
+          if (en.type === "archer") {
+            const ang = Math.atan2(p.y - en.y, p.x - en.x);
+            projectilesRef.current.push({ x: en.x, y: en.y, vx: Math.cos(ang) * 7, vy: Math.sin(ang) * 7, damage: 10, range: 8, traveled: 0, type: "enemy", enemy: true });
+          } else {
+            damagePlayer(14);
+          }
+        }
+      }
+      en.walkPhase = (en.walkPhase + dt * 3) % 1;
+      const toP = Math.atan2((en.state === "chase" || en.state === "attack" ? p.y - en.y : en.patrolTarget.y - en.y), (en.state === "chase" || en.state === "attack" ? p.x - en.x : en.patrolTarget.x - en.x));
+      en.dir = Math.round(((toP + Math.PI * 2) % (Math.PI * 2)) / (Math.PI / 4)) % 8;
+    });
+
+    // enemy projectiles hitting player
+    projectilesRef.current = projectilesRef.current.filter((proj) => {
+      if (!proj.enemy) return true;
+      if (dist(proj, p) < 0.5) { damagePlayer(proj.damage); return false; }
+      return true;
+    });
+
+    // crystal tower periodically spawns raiders until destroyed
+    const tower = w.crystalTower;
+    if (tower && !tower.destroyed) {
+      tower.spawnCD -= dt;
+      if (tower.spawnCD <= 0) {
+        tower.spawnCD = 7;
+        const aliveSpawned = tower.spawnedIds.filter((id) => { const e = w.enemies.find((x) => x.id === id); return e && e.alive; }).length;
+        if (aliveSpawned < 3) {
+          const id = "tower_spawn_" + Math.random().toString(36).slice(2, 7);
+          const ne = makeEnemy(id, "grunt", tower.x + rand(-2, 2), tower.y + rand(-2, 2));
+          w.enemies.push(ne);
+          tower.spawnedIds.push(id);
+        }
+      }
+    }
+
+    // ---- Village Defense: wave-survival event, triggered near the village center ----
+    updateVillageDefense(dt, w, p);
+
+    // ---- Escort: Maren walks the road; ambushes spawn at set points ----
+    updateEscort(dt, w, p);
+
+    // boss — gated behind the full mission chain, not just leader+wolf
+    const m = missionsRef.current;
+    const allPriorDone = ["m_camp", "m_wolf", "m_tower", "m_wave", "m_escort", "m_leader"].every(
+      (id) => m.find((x) => x.id === id && x.done)
+    );
+    if (allPriorDone) runRef.current.gateOpen = true;
+    if (runRef.current.gateOpen && !runRef.current.boss && dist(p, w.bossArena) < w.bossArena.r) spawnBoss();
+    const boss = runRef.current.boss;
+    if (boss) {
+      boss.t += dt;
+      const d = dist(boss, p);
+      const ang = Math.atan2(p.y - boss.y, p.x - boss.x);
+      boss.dir = Math.round(((ang + Math.PI * 2) % (Math.PI * 2)) / (Math.PI / 4)) % 8;
+      if (d < 7 && d > 1.4) { boss.x += Math.cos(ang) * 1.6 * dt; boss.y += Math.sin(ang) * 1.6 * dt; }
+      boss.attackCD -= dt;
+      if (boss.attackCD <= 0 && d < 1.6) { boss.attackCD = 1.3; damagePlayer(20); }
+      if (boss.attackCD <= 0 && d >= 1.6 && d < 8 && Math.random() < 0.01) {
+        boss.attackCD = 1.8;
+        projectilesRef.current.push({ x: boss.x, y: boss.y, vx: Math.cos(ang) * 5, vy: Math.sin(ang) * 5, damage: 16, range: 10, traveled: 0, type: "enemy", enemy: true });
+      }
+    }
+
+    // particles
+    particlesRef.current = particlesRef.current.filter((part) => updateParticle(part, dt));
+
+    camRef.current.x = lerp(camRef.current.x, p.x, 0.15);
+    camRef.current.y = lerp(camRef.current.y, p.y, 0.15);
+
+    setHud({
+      health: p.health, stamina: p.stamina, coins: saveRef.current.coins, crystals: saveRef.current.crystals,
+      weapon: p.weapon, boss: boss ? { hp: boss.hp, maxHp: boss.maxHp } : null,
+      village: w.villageDefense.started && !w.villageDefense.completed && !w.villageDefense.failed
+        ? { hp: w.villageDefense.villageHp, maxHp: w.villageDefense.maxVillageHp, wave: w.villageDefense.wave, totalWaves: w.villageDefense.totalWaves }
+        : null,
+      escort: w.escort.started && !w.escort.completed && !w.escort.failed
+        ? { hp: w.escort.hp, maxHp: w.escort.maxHp }
+        : null,
+    });
+  }
+
+  function moveToward(entity, target, speedMul, dt) {
+    const ang = Math.atan2(target.y - entity.y, target.x - entity.x);
+    const d = dist(entity, target);
+    if (d > 0.2) {
+      entity.x += Math.cos(ang) * speedMul * dt;
+      entity.y += Math.sin(ang) * speedMul * dt;
+    }
+  }
+
+  // ---------------- Drawing ----------------
+  function draw() {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    const W = canvas.width, H = canvas.height;
+    const w = worldRef.current, p = playerRef.current;
+    const cam = camRef.current;
+
+    const grad = ctx.createLinearGradient(0, 0, 0, H);
+    grad.addColorStop(0, "#0d2b25"); grad.addColorStop(1, "#04100d");
+    ctx.fillStyle = grad; ctx.fillRect(0, 0, W, H);
+
+    const originX = W / 2, originY = H / 2.6;
+
+    // visible tile range based on camera
+    const range = 18;
+    const camTileX = Math.round(cam.x), camTileY = Math.round(cam.y);
+    for (let ty = -range; ty <= range; ty++) {
+      for (let tx = -range; tx <= range; tx++) {
+        const wx = camTileX + tx, wy = camTileY + ty;
+        if (wx < 0 || wy < 0 || wx >= MAP_SIZE || wy >= MAP_SIZE) continue;
+        const screen = worldToScreen(wx, wy, cam.x, cam.y);
+        const sx = originX + screen.x, sy = originY + screen.y;
+        if (sx < -TILE_W || sx > W + TILE_W || sy < -TILE_H * 2 || sy > H + TILE_H * 2) continue;
+        const tile = w.tiles[wy][wx];
+        drawGroundTile(ctx, sx, sy, tile.biome, tile.variant);
+      }
+    }
+
+    // collect renderables with depth key for sorting
+    const renderables = [];
+    w.rocks.forEach((r) => renderables.push({ depth: r.x + r.y, draw: () => { const s = worldToScreen(r.x, r.y, cam.x, cam.y); drawShadow(ctx, originX + s.x, originY + s.y + 4, r.scale); drawRock(ctx, originX + s.x, originY + s.y, r.scale); } }));
+    w.trees.forEach((t) => renderables.push({ depth: t.x + t.y, draw: () => { const s = worldToScreen(t.x, t.y, cam.x, cam.y); drawShadow(ctx, originX + s.x, originY + s.y + 6, t.scale * 0.8); drawTree(ctx, originX + s.x, originY + s.y, t.variant, t.scale); } }));
+    w.buildings.forEach((b) => renderables.push({ depth: b.x + b.y + 0.4, draw: () => { const s = worldToScreen(b.x, b.y, cam.x, cam.y); drawShadow(ctx, originX + s.x, originY + s.y + 8, 2.2); drawBuilding(ctx, originX + s.x, originY + s.y, b.w, b.h, b.roof, b.wall); if (b.isShop) { ctx.save(); ctx.fillStyle = COLORS.gold; ctx.font = "bold 11px sans-serif"; ctx.textAlign = "center"; ctx.fillText("SHOP", originX + s.x, originY + s.y - b.h - 32); ctx.restore(); } } }));
+
+    [...w.coins, ...w.crystals].forEach((item) => {
+      if (item.taken) return;
+      renderables.push({ depth: item.x + item.y, draw: () => {
+        const s = worldToScreen(item.x, item.y, cam.x, cam.y);
+        const sx = originX + s.x, sy = originY + s.y - 10 + Math.sin(item.phase) * 4;
+        ctx.save(); ctx.translate(sx, sy);
+        const color = item.type === "coin" ? COLORS.gold : COLORS.cyan;
+        ctx.shadowColor = color; ctx.shadowBlur = 14; ctx.fillStyle = color;
+        if (item.type === "coin") { ctx.beginPath(); ctx.ellipse(0, 0, 7, 5, 0, 0, Math.PI * 2); ctx.fill(); }
+        else { ctx.rotate(item.phase); ctx.beginPath(); ctx.moveTo(0, -8); ctx.lineTo(6, 0); ctx.lineTo(0, 8); ctx.lineTo(-6, 0); ctx.closePath(); ctx.fill(); }
+        ctx.restore();
+      }});
+    });
+
+    w.pois.forEach((poi) => {
+      if (poi.discovered) return;
+      renderables.push({ depth: poi.x + poi.y, draw: () => {
+        const s = worldToScreen(poi.x, poi.y, cam.x, cam.y);
+        const sx = originX + s.x, sy = originY + s.y;
+        ctx.save(); ctx.translate(sx, sy - 14 + Math.sin(Date.now() / 400) * 3);
+        ctx.fillStyle = COLORS.gold; ctx.font = "bold 16px sans-serif"; ctx.textAlign = "center";
+        ctx.shadowColor = COLORS.gold; ctx.shadowBlur = 10;
+        ctx.fillText("?", 0, 0);
+        ctx.restore();
+      }});
+    });
+
+    w.enemies.forEach((en) => {
+      if (!en.alive) return;
+      const isSpecial = en.type === "miniboss" || en.type === "elite";
+      renderables.push({ depth: en.x + en.y + 0.2, draw: () => {
+        const s = worldToScreen(en.x, en.y, cam.x, cam.y);
+        const sx = originX + s.x, sy = originY + s.y;
+        drawShadow(ctx, sx, sy + 4, isSpecial ? 1.5 : 1);
+        drawCharacter(ctx, sx, sy, {
+          dir: en.dir, walkPhase: en.state === "patrol" || en.state === "chase" ? en.walkPhase : 0,
+          attackPhase: en.state === "attack" && en.attackCD > 0.8 ? (1.3 - en.attackCD) : null,
+          isEnemy: true, enemyHue: en.type === "miniboss" ? "#6b2a2a" : en.type === "elite" ? "#8b5a1a" : en.type === "archer" ? "#5a3a8b" : "#8b2fb5",
+          weapon: en.type === "archer" ? "bow" : "sword", hurt: en.flash > 0,
+          scale: isSpecial ? 1.4 : 1,
+          glow: en.state === "chase" || en.state === "attack" ? "#ff6b6b" : isSpecial ? COLORS.gold : null,
+        });
+        const barW = isSpecial ? 50 : 32, barY = isSpecial ? sy - 58 : sy - 46;
+        ctx.fillStyle = "rgba(0,0,0,0.5)"; ctx.fillRect(sx - barW / 2, barY, barW, isSpecial ? 5 : 4);
+        ctx.fillStyle = isSpecial ? COLORS.gold : COLORS.red; ctx.fillRect(sx - barW / 2, barY, barW * (en.hp / en.maxHp), isSpecial ? 5 : 4);
+        if (isSpecial) { ctx.fillStyle = "#fff"; ctx.font = "bold 10px sans-serif"; ctx.textAlign = "center"; ctx.fillText(en.name, sx, barY - 6); }
+        if (en.state === "alert") { ctx.fillStyle = COLORS.gold; ctx.font = "bold 14px sans-serif"; ctx.textAlign = "center"; ctx.fillText("!", sx, sy - (isSpecial ? 66 : 52)); }
+      }});
+    });
+
+    const tower = w.crystalTower;
+    if (tower && !tower.destroyed) {
+      renderables.push({ depth: tower.x + tower.y, draw: () => {
+        const s = worldToScreen(tower.x, tower.y, cam.x, cam.y);
+        const sx = originX + s.x, sy = originY + s.y;
+        drawShadow(ctx, sx, sy + 6, 1.8);
+        ctx.save(); ctx.translate(sx, sy);
+        ctx.fillStyle = "#3a2a4a"; ctx.fillRect(-10, -54, 20, 54);
+        ctx.fillStyle = "#2a1d38"; ctx.fillRect(6, -54, 4, 54);
+        ctx.shadowColor = COLORS.violet; ctx.shadowBlur = 16; ctx.fillStyle = COLORS.violet;
+        ctx.beginPath(); ctx.moveTo(0, -68); ctx.lineTo(8, -54); ctx.lineTo(0, -42); ctx.lineTo(-8, -54); ctx.closePath(); ctx.fill();
+        ctx.restore();
+        ctx.fillStyle = "rgba(0,0,0,0.5)"; ctx.fillRect(sx - 26, sy - 78, 52, 6);
+        ctx.fillStyle = COLORS.violet; ctx.fillRect(sx - 26, sy - 78, 52 * (tower.hp / tower.maxHp), 6);
+        ctx.fillStyle = "#fff"; ctx.font = "bold 10px sans-serif"; ctx.textAlign = "center"; ctx.fillText("Crystal Tower", sx, sy - 84);
+      }});
+    }
+
+    const camp = w.banditCamp;
+    if (camp && !camp.cleared) {
+      renderables.push({ depth: camp.x + camp.y - 0.5, draw: () => {
+        const s = worldToScreen(camp.x, camp.y, cam.x, cam.y);
+        const sx = originX + s.x, sy = originY + s.y;
+        ctx.save(); ctx.globalAlpha = 0.5; ctx.strokeStyle = "#b53a3a"; ctx.lineWidth = 2;
+        for (let i = 0; i < 8; i++) {
+          const ang = (i / 8) * Math.PI * 2;
+          const wx = camp.x + Math.cos(ang) * camp.r, wy = camp.y + Math.sin(ang) * camp.r;
+          const ps = worldToScreen(wx, wy, cam.x, cam.y);
+          if (i === 0) ctx.beginPath();
+          ctx.lineTo(originX + ps.x, originY + ps.y - 10);
+          if (i === 7) ctx.closePath();
+        }
+        ctx.stroke(); ctx.restore();
+        ctx.fillStyle = COLORS.red; ctx.font = "bold 11px sans-serif"; ctx.textAlign = "center";
+        ctx.fillText("⚠ Bandit Camp", sx, sy - 70);
+      }});
+    }
+
+    // village defense trigger marker (shown until the event starts)
+    if (!w.villageDefense.started) {
+      const vp = w.villageDefense.triggerPos;
+      renderables.push({ depth: vp.x + vp.y, draw: () => {
+        const s = worldToScreen(vp.x, vp.y, cam.x, cam.y);
+        const sx = originX + s.x, sy = originY + s.y - 14 + Math.sin(Date.now() / 400) * 3;
+        ctx.save(); ctx.translate(sx, sy);
+        ctx.fillStyle = COLORS.cyan; ctx.font = "bold 16px sans-serif"; ctx.textAlign = "center";
+        ctx.shadowColor = COLORS.cyan; ctx.shadowBlur = 10;
+        ctx.fillText("🛡️", 0, 0);
+        ctx.restore();
+      }});
+    }
+
+    // Maren (escort NPC) — only relevant once her trigger zone exists in the world
+    const es = w.escort;
+    if (!es.completed && !es.failed) {
+      if (!es.started) {
+        renderables.push({ depth: es.triggerPos.x + es.triggerPos.y, draw: () => {
+          const s = worldToScreen(es.triggerPos.x, es.triggerPos.y, cam.x, cam.y);
+          const sx = originX + s.x, sy = originY + s.y;
+          drawShadow(ctx, sx, sy + 4, 1);
+          drawCharacter(ctx, sx, sy, { dir: 2, walkPhase: 0, weapon: "sword", bodyColor: "#c98f1f", accentColor: "#4a3220", glow: COLORS.gold });
+        }});
+      } else if (es.hp > 0) {
+        renderables.push({ depth: es.x + es.y + 0.2, draw: () => {
+          const s = worldToScreen(es.x, es.y, cam.x, cam.y);
+          const sx = originX + s.x, sy = originY + s.y;
+          drawShadow(ctx, sx, sy + 4, 1);
+          drawCharacter(ctx, sx, sy, { dir: es.dir, walkPhase: es.walkPhase, weapon: "sword", bodyColor: "#c98f1f", accentColor: "#4a3220", glow: COLORS.gold });
+          ctx.fillStyle = "rgba(0,0,0,0.5)"; ctx.fillRect(sx - 16, sy - 46, 32, 4);
+          ctx.fillStyle = COLORS.gold; ctx.fillRect(sx - 16, sy - 46, 32 * (es.hp / es.maxHp), 4);
+        }});
+      }
+    }
+
+    const boss = runRef.current.boss;
+    if (boss) {
+      renderables.push({ depth: boss.x + boss.y + 0.3, draw: () => {
+        const s = worldToScreen(boss.x, boss.y, cam.x, cam.y);
+        const sx = originX + s.x, sy = originY + s.y;
+        const pulse = 1 + Math.sin(boss.t * 3) * 0.04;
+        drawShadow(ctx, sx, sy + 6, 2.4);
+        drawCharacter(ctx, sx, sy, { dir: boss.dir, walkPhase: boss.t % 1, weapon: "sword", isEnemy: true, enemyHue: "#5a1a6b", scale: 1.8 * pulse, glow: COLORS.violet });
+        ctx.fillStyle = "rgba(0,0,0,0.5)"; ctx.fillRect(sx - 40, sy - 90, 80, 7);
+        ctx.fillStyle = COLORS.red; ctx.fillRect(sx - 40, sy - 90, 80 * (boss.hp / boss.maxHp), 7);
+      }});
+    }
+
+    if (p.health > 0) {
+      renderables.push({ depth: p.x + p.y + 0.25, draw: () => {
+        const s = worldToScreen(p.x, p.y, cam.x, cam.y);
+        const sx = originX + s.x, sy = originY + s.y;
+        drawShadow(ctx, sx, sy + 4, 1);
+        const skin = saveRef.current.equippedSkins[p.weapon];
+        const skinDef = (WEAPON_SKINS[p.weapon] || []).find((sk) => sk.id === skin);
+        drawCharacter(ctx, sx, sy, {
+          dir: p.dir, walkPhase: p.walkPhase, attackPhase: p.attackPhase, hurt: p.hurtFlash > 0,
+          weapon: p.weapon, glow: skinDef && skinDef.id !== `${p.weapon}_default` ? skinDef.color : null,
+        });
+      }});
+    }
+
+    // projectiles
+    projectilesRef.current.forEach((proj) => {
+      renderables.push({ depth: proj.x + proj.y + 0.5, draw: () => {
+        const s = worldToScreen(proj.x, proj.y, cam.x, cam.y);
+        const sx = originX + s.x, sy = originY + s.y - 8;
+        ctx.save(); ctx.translate(sx, sy);
+        const color = proj.enemy ? "#ff6b6b" : proj.type === "bow" ? "#e8c97a" : COLORS.cyan;
+        ctx.shadowColor = color; ctx.shadowBlur = 10; ctx.fillStyle = color;
+        ctx.beginPath(); ctx.arc(0, 0, proj.type === "bow" ? 3 : 4, 0, Math.PI * 2); ctx.fill();
+        ctx.restore();
+      }});
+    });
+
+    // particles
+    particlesRef.current.forEach((part) => {
+      renderables.push({ depth: part.x + part.y + 0.6, draw: () => {
+        const s = worldToScreen(part.x, part.y, cam.x, cam.y);
+        drawParticle(ctx, part, originX + s.x, originY + s.y);
+      }});
+    });
+
+    renderables.sort((a, b) => a.depth - b.depth);
+    renderables.forEach((r) => r.draw());
+
+    // vignette
+    const vg = ctx.createRadialGradient(W / 2, H / 2, H * 0.3, W / 2, H / 2, H * 0.75);
+    vg.addColorStop(0, "rgba(0,0,0,0)"); vg.addColorStop(1, "rgba(0,0,0,0.45)");
+    ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+
+    // minimap
+    const mmSize = 96, mmX = W - mmSize - 14, mmY = 14;
+    ctx.save();
+    ctx.fillStyle = "rgba(10,12,16,0.75)"; ctx.strokeStyle = "rgba(94,234,212,0.35)"; ctx.lineWidth = 1.5;
+    roundRect(ctx, mmX, mmY, mmSize, mmSize, 10); ctx.fill(); ctx.stroke();
+    const sx2 = mmSize / MAP_SIZE, sy2 = mmSize / MAP_SIZE;
+    w.coins.forEach((c) => { if (!c.taken) { ctx.fillStyle = COLORS.gold; ctx.fillRect(mmX + c.x * sx2, mmY + c.y * sy2, 2, 2); } });
+    w.crystals.forEach((c) => { if (!c.taken) { ctx.fillStyle = COLORS.cyan; ctx.fillRect(mmX + c.x * sx2, mmY + c.y * sy2, 2, 2); } });
+    w.enemies.forEach((e) => { if (e.alive) { ctx.fillStyle = COLORS.red; ctx.fillRect(mmX + e.x * sx2, mmY + e.y * sy2, 3, 3); } });
+    ctx.fillStyle = COLORS.cyan;
+    ctx.beginPath(); ctx.arc(mmX + p.x * sx2, mmY + p.y * sy2, 3, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+
+  function roundRect(ctx, x, y, w, h, r) {
+    ctx.beginPath(); ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+  }
+
+  // ---------------- Canvas resize ----------------
+  useEffect(() => {
+    function resize() {
+      const canvas = canvasRef.current; if (!canvas) return;
+      const parent = canvas.parentElement;
+      canvas.width = parent.clientWidth; canvas.height = parent.clientHeight;
+    }
+    resize();
+    window.addEventListener("resize", resize);
+    return () => window.removeEventListener("resize", resize);
+  }, [screen]);
+
+  // ---------------- Keyboard ----------------
+  useEffect(() => {
+    if (screen !== "playing") return;
+    const down = (e) => {
+      const input = inputRef.current;
+      if (e.code === "KeyW" || e.code === "ArrowUp") input.joy.y = -1;
+      if (e.code === "KeyS" || e.code === "ArrowDown") input.joy.y = 1;
+      if (e.code === "KeyA" || e.code === "ArrowLeft") input.joy.x = -1;
+      if (e.code === "KeyD" || e.code === "ArrowRight") input.joy.x = 1;
+      if (e.code === "Space" || e.code === "KeyF" || e.code === "KeyJ") { input.attackQueued = true; e.preventDefault(); }
+      if (e.code === "ShiftLeft" || e.code === "ShiftRight") input.sprintHeld = true;
+      if (e.code === "Digit1") switchWeapon("sword");
+      if (e.code === "Digit2") switchWeapon("bow");
+      if (e.code === "Digit3") switchWeapon("blaster");
+      if (e.code === "Escape") togglePause();
+    };
+    const up = (e) => {
+      const input = inputRef.current;
+      if ((e.code === "KeyW" || e.code === "ArrowUp") && input.joy.y < 0) input.joy.y = 0;
+      if ((e.code === "KeyS" || e.code === "ArrowDown") && input.joy.y > 0) input.joy.y = 0;
+      if ((e.code === "KeyA" || e.code === "ArrowLeft") && input.joy.x < 0) input.joy.x = 0;
+      if ((e.code === "KeyD" || e.code === "ArrowRight") && input.joy.x > 0) input.joy.x = 0;
+      if (e.code === "ShiftLeft" || e.code === "ShiftRight") input.sprintHeld = false;
+    };
+    window.addEventListener("keydown", down);
+    window.addEventListener("keyup", up);
+    return () => { window.removeEventListener("keydown", down); window.removeEventListener("keyup", up); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [screen]);
+
+  function switchWeapon(w) {
+    if (playerRef.current) { playerRef.current.weapon = w; sfx.button(); }
+  }
+  function togglePause() {
+    runRef.current.paused = !runRef.current.paused;
+    setScreen(runRef.current.paused ? "paused" : "playing");
+  }
+
+  // ---------------- Touch joystick ----------------
+  const joyTouchId = useRef(null);
+  const joyOrigin = useRef({ x: 0, y: 0 });
+  const [joyVisual, setJoyVisual] = useState({ x: 0, y: 0, active: false, baseX: 0, baseY: 0 });
+  function onTouchStartJoy(e) {
+    const t = e.changedTouches[0];
+    joyTouchId.current = t.identifier;
+    joyOrigin.current = { x: t.clientX, y: t.clientY };
+    setJoyVisual({ x: 0, y: 0, active: true, baseX: t.clientX, baseY: t.clientY });
+  }
+  function onTouchMoveJoy(e) {
+    for (const t of e.changedTouches) {
+      if (t.identifier !== joyTouchId.current) continue;
+      let dx = t.clientX - joyOrigin.current.x, dy = t.clientY - joyOrigin.current.y;
+      const max = 44; const len = Math.hypot(dx, dy);
+      if (len > max) { dx = (dx / len) * max; dy = (dy / len) * max; }
+      inputRef.current.joy = { x: dx / max, y: dy / max };
+      setJoyVisual((v) => ({ ...v, x: dx, y: dy }));
+    }
+  }
+  function onTouchEndJoy(e) {
+    for (const t of e.changedTouches) {
+      if (t.identifier === joyTouchId.current) { joyTouchId.current = null; inputRef.current.joy = { x: 0, y: 0 }; setJoyVisual((v) => ({ ...v, active: false })); }
+    }
+  }
+
+  function buySkin(item) {
+    setSave((s) => {
+      if (s.ownedSkins.includes(item.id)) return s;
+      const currency = item.currency || "coins";
+      const bal = currency === "coins" ? s.coins : s.crystals;
+      if (bal < item.price) { toast(`Not enough ${currency}`, "❌"); sfx.hit(); return s; }
+      sfx.coin();
+      const next = { ...s, ownedSkins: [...s.ownedSkins, item.id] };
+      if (currency === "coins") next.coins -= item.price; else next.crystals -= item.price;
+      return next;
+    });
+  }
+  function equipSkin(weapon, skinId) {
+    sfx.button();
+    setSave((s) => ({ ...s, equippedSkins: { ...s.equippedSkins, [weapon]: skinId } }));
+  }
+
+  // ============================================================
+  // RENDER
+  // ============================================================
+  return (
+    <div style={{ width: "100%", height: "100vh", background: COLORS.bgVoid, fontFamily: "'Segoe UI', system-ui, sans-serif", position: "relative", overflow: "hidden", userSelect: "none", touchAction: "none" }}>
+      <style>{`
+        @keyframes floatIn { from { opacity:0; transform:translateY(20px); } to { opacity:1; transform:translateY(0); } }
+        @keyframes toastIn { from { opacity:0; transform:translateY(-10px); } to { opacity:1; transform:translateY(0); } }
+        @keyframes slideIn { from { opacity:0; transform:translateX(50px); } to { opacity:1; transform:translateX(0); } }
+        @keyframes pulse { 0%,100% { opacity:1; } 50% { opacity:0.6; } }
+        .nx-logo { font-weight:900; letter-spacing:0.1em; background:linear-gradient(180deg,#bff6ec,${COLORS.cyan} 35%,#2fd9c2 60%,${COLORS.violet} 100%); -webkit-background-clip:text; background-clip:text; color:transparent; filter:drop-shadow(0 0 16px rgba(94,234,212,0.5)); }
+        .nx-btn { font-weight:700; letter-spacing:0.04em; color:#EAFBF8; background:linear-gradient(180deg,#1c2730,#121920); border:1px solid rgba(94,234,212,0.25); padding:13px 30px; border-radius:10px; cursor:pointer; text-transform:uppercase; box-shadow:0 4px 0 rgba(0,0,0,0.4); transition:transform .12s; }
+        .nx-btn:active { transform:translateY(2px); }
+        .nx-btn.primary { background:linear-gradient(180deg,#2fd9c2,#1aa68f); color:#06201b; border-color:transparent; box-shadow:0 4px 0 #0c5a4d; }
+        .weapon-slot { width:46px;height:46px;border-radius:11px;display:flex;align-items:center;justify-content:center;font-size:20px;cursor:pointer;border:2px solid transparent; }
+        .weapon-slot.active { border-color:${COLORS.cyan}; background:rgba(94,234,212,0.15); }
+      `}</style>
+
+      {screen === "boot" && (
+        <div style={{ position: "absolute", inset: 0, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", background: "radial-gradient(ellipse at center,#0d2b25 0%,#050608 75%)" }}>
+          <div className="nx-logo" style={{ fontSize: "clamp(40px,10vw,72px)" }}>NEROX</div>
+          <div style={{ width: 280, height: 8, background: "rgba(255,255,255,0.08)", borderRadius: 5, overflow: "hidden", marginTop: 26 }}>
+            <div style={{ height: "100%", width: `${loadPct}%`, background: `linear-gradient(90deg,${COLORS.cyan},${COLORS.violet})`, transition: "width .15s" }} />
+          </div>
+          <div style={{ marginTop: 14, color: COLORS.textDim, fontSize: 12 }}>{saveLoaded ? "Loading Mystic Forest…" : "Loading saved progress…"}</div>
+        </div>
+      )}
+
+      {screen === "menu" && (
+        <MenuScreen save={save} onPlay={startGame} onShop={() => setScreen("shop")} onAch={() => setScreen("achievements")} onMissions={() => setScreen("missions")} sfx={sfx} />
+      )}
+      {screen === "shop" && <ShopScreen save={save} shopTab={shopTab} setShopTab={setShopTab} onBuy={buySkin} onEquip={equipSkin} onClose={() => setScreen("menu")} sfx={sfx} />}
+      {screen === "achievements" && <AchievementsScreen save={save} onClose={() => setScreen("menu")} />}
+      {screen === "missions" && <MissionsScreen missions={missions} onClaim={claimMission} onClose={() => setScreen("menu")} sfx={sfx} />}
+
+      {(screen === "playing" || screen === "paused") && (
+        <div style={{ position: "absolute", inset: 0 }}>
+          <div style={{ width: "100%", height: "100%" }}>
+            <canvas ref={canvasRef} style={{ display: "block", width: "100%", height: "100%" }} />
+          </div>
+
+          <div style={{ position: "absolute", top: 14, left: 14, display: "flex", flexDirection: "column", gap: 8 }}>
+            <HudPill icon={<CoinDot />} value={hud.coins} />
+            <HudPill icon={<CrystalDot />} value={hud.crystals} />
+            <div style={{ width: 170 }}>
+              <div style={{ fontSize: 10, color: COLORS.textDim, fontWeight: 700, letterSpacing: "0.05em", marginBottom: 2 }}>HEALTH</div>
+              <Bar value={hud.health} max={100} color="#ef4444" bg="rgba(239,68,68,0.3)" h={12} />
+              <div style={{ marginTop: 4 }}><Bar value={hud.stamina} max={100} color={COLORS.cyan} bg="rgba(94,234,212,0.25)" h={6} /></div>
+            </div>
+          </div>
+
+          {hud.boss && (
+            <div style={{ position: "absolute", top: 14, left: "50%", transform: "translateX(-50%)", width: "min(70vw,380px)", textAlign: "center" }}>
+              <div style={{ fontWeight: 700, fontSize: 12, letterSpacing: "0.08em", color: "#f87171", marginBottom: 3 }}>SHADOW GUARDIAN</div>
+              <Bar value={hud.boss.hp} max={hud.boss.maxHp} color="#ef4444" bg="rgba(239,68,68,0.3)" h={13} />
+            </div>
+          )}
+
+          {hud.village && (
+            <div style={{ position: "absolute", top: 14, left: "50%", transform: "translateX(-50%)", width: "min(70vw,380px)", textAlign: "center" }}>
+              <div style={{ fontWeight: 700, fontSize: 12, letterSpacing: "0.08em", color: COLORS.cyan, marginBottom: 3 }}>VILLAGE — WAVE {hud.village.wave}/{hud.village.totalWaves}</div>
+              <Bar value={hud.village.hp} max={hud.village.maxHp} color={COLORS.cyan} bg="rgba(94,234,212,0.25)" h={13} />
+            </div>
+          )}
+
+          {hud.escort && (
+            <div style={{ position: "absolute", top: 14, left: "50%", transform: "translateX(-50%)", width: "min(60vw,300px)", textAlign: "center" }}>
+              <div style={{ fontWeight: 700, fontSize: 12, letterSpacing: "0.08em", color: COLORS.gold, marginBottom: 3 }}>MAREN</div>
+              <Bar value={hud.escort.hp} max={hud.escort.maxHp} color={COLORS.gold} bg="rgba(244,201,93,0.25)" h={13} />
+            </div>
+          )}
+
+          {villagePrompt && (
+            <div style={{ position: "absolute", bottom: 160, left: "50%", transform: "translateX(-50%)", textAlign: "center" }}>
+              <button className="nx-btn primary" onClick={() => { sfx.button(); startVillageDefense(); }}>🛡️ Defend the Village</button>
+            </div>
+          )}
+          {escortPrompt && (
+            <div style={{ position: "absolute", bottom: 160, left: "50%", transform: "translateX(-50%)", textAlign: "center" }}>
+              <button className="nx-btn primary" onClick={() => { sfx.button(); startEscort(); }}>🧭 Begin Escort</button>
+            </div>
+          )}
+
+          <div onClick={() => { sfx.button(); togglePause(); }} style={iconBtnStyle({ position: "absolute", top: 14, right: 14 })}>⏸</div>
+
+          {/* Weapon switcher */}
+          <div style={{ position: "absolute", bottom: 100, left: 14, display: "flex", gap: 8 }}>
+            {Object.keys(WEAPONS).map((w) => (
+              <div key={w} className={`weapon-slot ${hud.weapon === w ? "active" : ""}`} style={{ background: "rgba(17,22,28,0.85)" }} onClick={() => switchWeapon(w)}>
+                {WEAPONS[w].icon}
+              </div>
+            ))}
+          </div>
+
+          {/* Touch joystick zone (left half) */}
+          <div style={{ position: "absolute", left: 0, top: 0, width: "50%", height: "100%" }}
+            onTouchStart={onTouchStartJoy} onTouchMove={onTouchMoveJoy} onTouchEnd={onTouchEndJoy} onTouchCancel={onTouchEndJoy} />
+          {joyVisual.active && (
+            <div style={{ position: "fixed", left: joyVisual.baseX - 44, top: joyVisual.baseY - 44, width: 88, height: 88, pointerEvents: "none" }}>
+              <div style={{ position: "absolute", width: 88, height: 88, borderRadius: "50%", background: "rgba(94,234,212,0.08)", border: "2px solid rgba(94,234,212,0.3)" }} />
+              <div style={{ position: "absolute", left: 44 + joyVisual.x - 22, top: 44 + joyVisual.y - 22, width: 44, height: 44, borderRadius: "50%", background: "rgba(94,234,212,0.4)", border: "2px solid rgba(94,234,212,0.7)" }} />
+            </div>
+          )}
+
+          <div style={{ position: "absolute", bottom: 26, right: 18, display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 12 }}>
+            <button onTouchStart={(e) => { e.preventDefault(); inputRef.current.attackQueued = true; }} onClick={() => { inputRef.current.attackQueued = true; }} style={actionBtnStyle(62, "radial-gradient(circle at 35% 30%,#ffb3b3,#c0392b)")}>⚔</button>
+            <button onTouchStart={(e) => { e.preventDefault(); inputRef.current.sprintHeld = true; }} onTouchEnd={(e) => { e.preventDefault(); inputRef.current.sprintHeld = false; }} onMouseDown={() => { inputRef.current.sprintHeld = true; }} onMouseUp={() => { inputRef.current.sprintHeld = false; }} style={actionBtnStyle(50, "radial-gradient(circle at 35% 30%,#e0a8ff,#7d2fb5)")}>⚡</button>
+          </div>
+        </div>
+      )}
+
+      {screen === "paused" && <PauseOverlay onResume={togglePause} onSettings={() => setScreen("settings")} onRestart={() => { respawn(); togglePause(); }} onMenu={() => setScreen("menu")} sfx={sfx} />}
+      {screen === "settings" && <SettingsScreen save={save} setSave={setSave} onClose={() => setScreen(runRef.current.paused ? "paused" : "menu")} sfx={sfx} />}
+      {screen === "result" && resultData && <ResultOverlay data={resultData} onContinue={() => setScreen("menu")} sfx={sfx} />}
+
+      <div style={{ position: "fixed", top: 90, left: "50%", transform: "translateX(-50%)", zIndex: 60, display: "flex", flexDirection: "column", gap: 8, alignItems: "center", pointerEvents: "none" }}>
+        {toasts.map((t) => (
+          <div key={t.id} style={{ background: "rgba(10,12,16,0.85)", border: "1px solid rgba(94,234,212,0.4)", borderRadius: 10, padding: "9px 20px", fontWeight: 700, fontSize: 13, color: "#fff", display: "flex", gap: 8, animation: "toastIn .3s ease" }}>
+            <span>{t.icon}</span><span>{t.msg}</span>
+          </div>
+        ))}
+      </div>
+
+      {achPopup && (
+        <div style={{ position: "fixed", top: 100, right: 18, zIndex: 61, background: "linear-gradient(135deg,#1c1408,#2a1d0a)", border: `1px solid ${COLORS.gold}`, borderRadius: 14, padding: "12px 18px", display: "flex", gap: 10, alignItems: "center", maxWidth: 260, animation: "slideIn .4s ease" }}>
+          <div style={{ fontSize: 22 }}>🏆</div>
+          <div><div style={{ fontWeight: 800, fontSize: 11, color: COLORS.gold }}>ACHIEVEMENT UNLOCKED</div><div style={{ fontWeight: 700, fontSize: 13, color: "#fff" }}>{achPopup.name}</div><div style={{ fontSize: 10, color: COLORS.textDim }}>{achPopup.desc}</div></div>
+        </div>
+      )}
+      {missionPopup && (
+        <div style={{ position: "fixed", top: achPopup ? 170 : 100, right: 18, zIndex: 61, background: "linear-gradient(135deg,#0d2018,#0a2a25)", border: `1px solid ${COLORS.cyan}`, borderRadius: 14, padding: "12px 18px", display: "flex", gap: 10, alignItems: "center", maxWidth: 260, animation: "slideIn .4s ease" }}>
+          <div style={{ fontSize: 22 }}>✅</div>
+          <div><div style={{ fontWeight: 800, fontSize: 11, color: COLORS.cyan }}>MISSION COMPLETE</div><div style={{ fontWeight: 700, fontSize: 13, color: "#fff" }}>{missionPopup.title}</div></div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------------- Sub-components ----------------
+function CoinDot() { return <div style={{ width: 14, height: 14, borderRadius: "50%", background: `radial-gradient(circle at 35% 30%,#fff6d8,${COLORS.gold} 60%,#a9791f)`, boxShadow: "0 0 6px rgba(244,201,93,0.6)" }} />; }
+function CrystalDot() { return <div style={{ width: 11, height: 14, background: `linear-gradient(135deg,#bff6ec,${COLORS.cyan})`, clipPath: "polygon(50% 0%,100% 35%,80% 100%,20% 100%,0% 35%)", boxShadow: "0 0 6px rgba(94,234,212,0.6)" }} />; }
+function HudPill({ icon, value }) {
+  return <div style={{ display: "flex", alignItems: "center", gap: 7, background: "rgba(10,12,16,0.7)", border: "1px solid rgba(94,234,212,0.2)", borderRadius: 20, padding: "6px 14px", fontWeight: 700, fontSize: 14, color: "#fff", width: "fit-content" }}>{icon}<span>{value}</span></div>;
+}
+function Bar({ value, max, color, bg, h }) {
+  return <div style={{ height: h, background: bg, border: `1px solid ${color}55`, borderRadius: h / 2, overflow: "hidden" }}><div style={{ height: "100%", width: `${clamp((value / max) * 100, 0, 100)}%`, background: color, transition: "width .2s" }} /></div>;
+}
+function iconBtnStyle(extra) { return { width: 42, height: 42, borderRadius: 11, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(17,22,28,0.85)", border: "1px solid rgba(94,234,212,0.2)", color: "#EAFBF8", fontSize: 18, cursor: "pointer", ...extra }; }
+function actionBtnStyle(size, bg) { return { width: size, height: size, borderRadius: "50%", display: "flex", alignItems: "center", justifyContent: "center", fontSize: size > 56 ? 24 : 17, fontWeight: 800, color: "#fff", border: "2px solid rgba(255,255,255,0.3)", background: bg, cursor: "pointer" }; }
+
+function PanelShell({ title, onClose, children, width = 440 }) {
+  return (
+    <div style={{ position: "fixed", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", zIndex: 40, background: "rgba(5,6,8,0.6)" }}>
+      <div style={{ background: "linear-gradient(180deg,rgba(20,26,32,0.97),rgba(12,16,20,0.97))", border: "1px solid rgba(94,234,212,0.18)", borderRadius: 18, width: `min(${width}px,92vw)`, maxHeight: "86vh", overflowY: "auto", animation: "floatIn .3s ease", boxShadow: "0 30px 80px rgba(0,0,0,0.6)" }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "18px 22px", borderBottom: "1px solid rgba(94,234,212,0.12)", position: "sticky", top: 0, background: "rgba(15,20,25,0.96)" }}>
+          <div style={{ fontWeight: 800, fontSize: 18, color: "#EAFBF8", letterSpacing: "0.04em" }}>{title}</div>
+          <div onClick={onClose} style={{ width: 34, height: 34, borderRadius: 9, background: "rgba(255,255,255,0.05)", display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer", color: "#fff" }}>✕</div>
+        </div>
+        <div style={{ padding: 22 }}>{children}</div>
+      </div>
+    </div>
+  );
+}
+
+function MenuScreen({ save, onPlay, onShop, onAch, onMissions, sfx }) {
+  return (
+    <div style={{ position: "absolute", inset: 0, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center" }}>
+      <div style={{ position: "absolute", top: 16, left: 16, right: 16, display: "flex", justifyContent: "space-between" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 9, background: "rgba(17,22,28,0.85)", border: "1px solid rgba(94,234,212,0.2)", borderRadius: 30, padding: "6px 16px 6px 6px" }}>
+          <div style={{ width: 30, height: 30, borderRadius: "50%", background: `linear-gradient(135deg,${COLORS.cyan},${COLORS.violet})`, display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 900, color: "#06201b", fontSize: 12 }}>N</div>
+          <div><div style={{ fontWeight: 700, fontSize: 13, color: "#fff" }}>Wanderer</div><div style={{ fontSize: 10, color: COLORS.textDim }}>Level {save.level}</div></div>
+        </div>
+        <div style={{ display: "flex", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, background: "rgba(17,22,28,0.85)", border: "1px solid rgba(94,234,212,0.18)", borderRadius: 30, padding: "7px 14px", fontWeight: 700, fontSize: 13, color: "#fff" }}><CoinDot />{save.coins}</div>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, background: "rgba(17,22,28,0.85)", border: "1px solid rgba(94,234,212,0.18)", borderRadius: 30, padding: "7px 14px", fontWeight: 700, fontSize: 13, color: "#fff" }}><CrystalDot />{save.crystals}</div>
+        </div>
+      </div>
+
+      <div style={{ textAlign: "center", marginBottom: 16, animation: "floatIn .6s ease" }}>
+        <div className="nx-logo" style={{ fontSize: "clamp(46px,13vw,84px)", lineHeight: 1 }}>NEROX</div>
+        <div style={{ fontWeight: 600, letterSpacing: "0.4em", fontSize: 11, color: COLORS.cyan, opacity: 0.8, marginTop: 6, textTransform: "uppercase" }}>Crystal Realms</div>
+      </div>
+
+      <div style={{ display: "flex", flexDirection: "column", gap: 12, width: 230 }}>
+        <button className="nx-btn primary" onClick={() => { sfx.button(); onPlay(); }}>▶ Play</button>
+        <button className="nx-btn" onClick={() => { sfx.button(); onMissions(); }}>📜 Missions</button>
+        <button className="nx-btn" onClick={() => { sfx.button(); onShop(); }}>🛒 Shop</button>
+        <button className="nx-btn" onClick={() => { sfx.button(); onAch(); }}>🏆 Achievements</button>
+      </div>
+      <div style={{ position: "absolute", bottom: 6, fontSize: 10, color: COLORS.textDim, opacity: 0.6 }}>Isometric build · drag left side to move · progress auto-saves</div>
+    </div>
+  );
+}
+
+function SettingsScreen({ save, setSave, onClose, sfx }) {
+  return (
+    <PanelShell title="Settings" onClose={onClose} width={400}>
+      <Row label="Sound Effects" sub="Combat, pickups, ambience">
+        <Toggle on={save.settings.sfx} onClick={() => { sfx.button(); setSave((s) => ({ ...s, settings: { ...s.settings, sfx: !s.settings.sfx } })); }} />
+      </Row>
+      <div style={{ padding: "14px 0" }}>
+        <div style={{ fontWeight: 600, fontSize: 14, color: "#fff", marginBottom: 8 }}>Volume</div>
+        <input type="range" min={0} max={100} value={save.settings.volume} onChange={(e) => setSave((s) => ({ ...s, settings: { ...s.settings, volume: +e.target.value } }))} style={{ width: "100%" }} />
+      </div>
+      <button className="nx-btn" style={{ width: "100%", marginTop: 10, borderColor: "rgba(239,68,68,0.3)" }}
+        onClick={() => { sfx.button(); if (window.confirm("Reset all progress? This clears your save.")) { setSave(JSON.parse(JSON.stringify(DEFAULT_SAVE))); window.storage.delete("nerox-save", false).catch(() => {}); window.storage.delete("nerox-missions", false).catch(() => {}); } }}>
+        Reset Save Data
+      </button>
+    </PanelShell>
+  );
+}
+function Row({ label, sub, children }) {
+  return <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "12px 0", borderBottom: "1px solid rgba(255,255,255,0.06)" }}><div><div style={{ fontWeight: 600, fontSize: 14, color: "#fff" }}>{label}</div>{sub && <div style={{ fontSize: 11, color: COLORS.textDim }}>{sub}</div>}</div>{children}</div>;
+}
+function Toggle({ on, onClick }) {
+  return <div onClick={onClick} style={{ width: 48, height: 26, borderRadius: 14, background: on ? "linear-gradient(90deg,#1aa68f,#2fd9c2)" : "#2a323b", position: "relative", cursor: "pointer" }}><div style={{ width: 20, height: 20, borderRadius: "50%", background: "#fff", position: "absolute", top: 3, left: on ? 25 : 3, transition: "left .2s" }} /></div>;
+}
+
+function ShopScreen({ save, shopTab, setShopTab, onBuy, onEquip, onClose, sfx }) {
+  const items = WEAPON_SKINS[shopTab];
+  return (
+    <PanelShell title="Shop" onClose={onClose} width={520}>
+      <div style={{ display: "flex", gap: 10, marginBottom: 16 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, background: "rgba(17,22,28,0.85)", borderRadius: 20, padding: "6px 14px", fontWeight: 700, fontSize: 13, color: "#fff" }}><CoinDot />{save.coins}</div>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, background: "rgba(17,22,28,0.85)", borderRadius: 20, padding: "6px 14px", fontWeight: 700, fontSize: 13, color: "#fff" }}><CrystalDot />{save.crystals}</div>
+      </div>
+      <div style={{ display: "flex", gap: 8, marginBottom: 16 }}>
+        {Object.keys(WEAPONS).map((w) => (
+          <button key={w} className="nx-btn" style={{ padding: "8px 16px", fontSize: 12, background: shopTab === w ? "linear-gradient(180deg,#2fd9c2,#1aa68f)" : undefined, color: shopTab === w ? "#06201b" : undefined }} onClick={() => { sfx.button(); setShopTab(w); }}>
+            {WEAPONS[w].icon} {WEAPONS[w].name}
+          </button>
+        ))}
+      </div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(130px,1fr))", gap: 12 }}>
+        {items.map((item) => {
+          const owned = save.ownedSkins.includes(item.id);
+          const equipped = save.equippedSkins[shopTab] === item.id;
+          return (
+            <div key={item.id} style={{ background: "#161c22", border: equipped ? `1px solid ${COLORS.cyan}` : "1px solid rgba(255,255,255,0.07)", borderRadius: 14, padding: 14, display: "flex", flexDirection: "column", alignItems: "center", gap: 8, textAlign: "center" }}>
+              <div style={{ width: 50, height: 50, borderRadius: 12, background: "#11161c", display: "flex", alignItems: "center", justifyContent: "center" }}>
+                <div style={{ width: 24, height: 24, borderRadius: 6, background: item.color, boxShadow: `0 0 10px ${item.color}` }} />
+              </div>
+              <div style={{ fontWeight: 700, fontSize: 12, color: "#fff" }}>{item.name}</div>
+              {owned ? (
+                <button className="nx-btn" style={{ padding: "6px 14px", fontSize: 11, background: equipped ? "linear-gradient(180deg,#2fd9c2,#1aa68f)" : undefined, color: equipped ? "#06201b" : undefined }} onClick={() => onEquip(shopTab, item.id)}>{equipped ? "Equipped" : "Equip"}</button>
+              ) : (
+                <>
+                  <div style={{ fontSize: 11, color: COLORS.gold, fontWeight: 700, display: "flex", gap: 4, alignItems: "center" }}>{item.currency === "crystals" ? <CrystalDot /> : <CoinDot />}{item.price}</div>
+                  <button className="nx-btn primary" style={{ padding: "6px 14px", fontSize: 11 }} onClick={() => { sfx.button(); onBuy(item); }}>Buy</button>
+                </>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </PanelShell>
+  );
+}
+
+function AchievementsScreen({ save, onClose }) {
+  return (
+    <PanelShell title="Achievements" onClose={onClose}>
+      <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+        {ACHIEVEMENTS.map((a) => {
+          const prog = Math.min(save.achievements[a.id] || 0, a.goal);
+          const unlocked = !!save.achievementsUnlocked[a.id];
+          return (
+            <div key={a.id} style={{ display: "flex", alignItems: "center", gap: 12, background: unlocked ? "linear-gradient(90deg,rgba(244,201,93,0.08),#161c22)" : "#161c22", border: unlocked ? "1px solid rgba(244,201,93,0.4)" : "1px solid rgba(255,255,255,0.06)", borderRadius: 12, padding: "10px 14px" }}>
+              <div style={{ width: 38, height: 38, borderRadius: 9, background: unlocked ? `linear-gradient(135deg,${COLORS.gold},#c98f1f)` : "#222a32", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 17, flexShrink: 0 }}>{a.icon}</div>
+              <div style={{ flex: 1 }}>
+                <div style={{ fontWeight: 700, fontSize: 13, color: "#fff" }}>{a.name}</div>
+                <div style={{ fontSize: 10, color: COLORS.textDim }}>{a.desc}</div>
+                <div style={{ height: 4, background: "#2a323b", borderRadius: 3, marginTop: 5, overflow: "hidden" }}><div style={{ height: "100%", width: `${(prog / a.goal) * 100}%`, background: `linear-gradient(90deg,${COLORS.cyan},${COLORS.violet})` }} /></div>
+              </div>
+              <div style={{ fontWeight: 700, fontSize: 11, color: unlocked ? COLORS.gold : COLORS.textDim }}>{prog}/{a.goal}</div>
+            </div>
+          );
+        })}
+      </div>
+    </PanelShell>
+  );
+}
+
+function MissionsScreen({ missions, onClaim, onClose, sfx }) {
+  return (
+    <PanelShell title="Missions" onClose={onClose}>
+      <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+        {missions.map((m) => {
+          if (m.locked) {
+            const reqTitles = (m.requires || []).map((id) => missions.find((x) => x.id === id)?.title || id);
+            return (
+              <div key={m.id} style={{ background: "#13161a", border: "1px solid rgba(255,255,255,0.04)", borderRadius: 12, padding: "12px 16px", opacity: 0.55 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <div style={{ fontWeight: 700, fontSize: 14, color: COLORS.textDim }}>🔒 {m.title}</div>
+                </div>
+                <div style={{ fontSize: 11, color: COLORS.textDim, marginTop: 4 }}>Requires: {reqTitles.join(", ")}</div>
+              </div>
+            );
+          }
+          return (
+            <div key={m.id} style={{ background: m.claimed ? "#161c22" : m.done ? "linear-gradient(90deg,rgba(94,234,212,0.1),#161c22)" : "#161c22", border: m.done && !m.claimed ? `1px solid ${COLORS.cyan}` : "1px solid rgba(255,255,255,0.06)", borderRadius: 12, padding: "12px 16px" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                <div style={{ fontWeight: 700, fontSize: 14, color: "#fff" }}>{m.title}</div>
+                <div style={{ fontSize: 11, color: COLORS.textDim, fontWeight: 700 }}>{m.progress}/{m.goal}</div>
+              </div>
+              <div style={{ fontSize: 11, color: COLORS.textDim, marginBottom: 8 }}>{m.desc}</div>
+              <div style={{ height: 5, background: "#2a323b", borderRadius: 3, overflow: "hidden", marginBottom: 10 }}><div style={{ height: "100%", width: `${(m.progress / m.goal) * 100}%`, background: `linear-gradient(90deg,${COLORS.cyan},${COLORS.violet})` }} /></div>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <div style={{ display: "flex", gap: 10, fontSize: 12, fontWeight: 700, color: COLORS.gold }}>
+                  {m.reward.coins ? <span style={{ display: "flex", alignItems: "center", gap: 4 }}><CoinDot />{m.reward.coins}</span> : null}
+                  {m.reward.crystals ? <span style={{ display: "flex", alignItems: "center", gap: 4 }}><CrystalDot />{m.reward.crystals}</span> : null}
+                </div>
+                {m.done && !m.claimed && <button className="nx-btn primary" style={{ padding: "6px 16px", fontSize: 11 }} onClick={() => { sfx.button(); onClaim(m.id); }}>Claim</button>}
+                {m.claimed && <div style={{ fontSize: 11, color: COLORS.cyan, fontWeight: 700 }}>CLAIMED</div>}
+                {!m.done && <div style={{ fontSize: 11, color: COLORS.textDim }}>In progress</div>}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </PanelShell>
+  );
+}
+
+function PauseOverlay({ onResume, onSettings, onRestart, onMenu, sfx }) {
+  return (
+    <div style={{ position: "fixed", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", zIndex: 50, background: "rgba(5,6,8,0.7)" }}>
+      <div style={{ background: "linear-gradient(180deg,rgba(20,26,32,0.97),rgba(12,16,20,0.97))", border: "1px solid rgba(94,234,212,0.18)", borderRadius: 18, width: "min(320px,88vw)", padding: 26, textAlign: "center" }}>
+        <div className="nx-logo" style={{ fontSize: 28, marginBottom: 18 }}>PAUSED</div>
+        <div style={{ display: "flex", flexDirection: "column", gap: 11 }}>
+          <button className="nx-btn primary" onClick={() => { sfx.button(); onResume(); }}>▶ Resume</button>
+          <button className="nx-btn" onClick={() => { sfx.button(); onSettings(); }}>⚙ Settings</button>
+          <button className="nx-btn" onClick={() => { sfx.button(); onRestart(); }}>↺ Restart Checkpoint</button>
+          <button className="nx-btn" style={{ borderColor: "rgba(239,68,68,0.3)" }} onClick={() => { sfx.button(); onMenu(); }}>🏠 Main Menu</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ResultOverlay({ data, onContinue, sfx }) {
+  return (
+    <div style={{ position: "fixed", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", zIndex: 50, background: "rgba(5,6,8,0.7)" }}>
+      <div style={{ background: "linear-gradient(180deg,rgba(20,26,32,0.97),rgba(12,16,20,0.97))", border: "1px solid rgba(94,234,212,0.18)", borderRadius: 18, width: "min(360px,88vw)", padding: 26, textAlign: "center" }}>
+        <div style={{ fontSize: 48, marginBottom: 4 }}>{data.icon}</div>
+        <div className="nx-logo" style={{ fontSize: 26, marginBottom: 6 }}>{data.title}</div>
+        <div style={{ fontSize: 12, color: COLORS.textDim, marginBottom: 18 }}>{data.sub}</div>
+        {!data.isDeath && (
+          <div style={{ display: "flex", justifyContent: "center", gap: 22, marginBottom: 20 }}>
+            <div><div style={{ marginBottom: 4, display: "flex", justifyContent: "center" }}><CoinDot /></div><div style={{ fontWeight: 700, color: "#fff" }}>+{data.coins}</div></div>
+            <div><div style={{ marginBottom: 4, display: "flex", justifyContent: "center" }}><CrystalDot /></div><div style={{ fontWeight: 700, color: "#fff" }}>+{data.crystals}</div></div>
+          </div>
+        )}
+        <button className="nx-btn primary" style={{ width: "100%" }} onClick={() => { sfx.button(); onContinue(); }}>{data.isDeath ? "Back to Menu" : "Continue"}</button>
+      </div>
+    </div>
+  );
+}
